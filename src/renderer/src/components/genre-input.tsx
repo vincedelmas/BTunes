@@ -13,7 +13,8 @@ interface GenreInputProps {
 
 
 export function GenreInput({ id, value, genres, disabled, placeholder, onChange }: GenreInputProps) {
-    const selected = genres.find((genre) => genre === resolveGenre(value, genres)) ?? null;
+    const resolved = resolveGenre(value, genres);
+    const selected = genres.includes(resolved) ? resolved : null;
 
     return (
         <Combobox

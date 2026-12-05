@@ -4,6 +4,7 @@ import * as React from "react";
 import {cn} from "@/lib/utils";
 import {XIcon} from "lucide-react";
 import {Button} from "@/components/ui/button";
+import {registerDialogOverlay} from "@/lib/modal-overlay";
 import {Dialog as DialogPrimitive} from "@base-ui/react/dialog";
 
 function Dialog({ ...props }: DialogPrimitive.Root.Props) {
@@ -46,6 +47,8 @@ function DialogOverlay({
     className,
     ...props
 }: DialogPrimitive.Backdrop.Props) {
+    React.useEffect(() => registerDialogOverlay(), []);
+
     return (
         <DialogPrimitive.Backdrop
             data-slot="dialog-overlay"

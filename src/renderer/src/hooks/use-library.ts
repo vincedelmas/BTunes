@@ -1,8 +1,11 @@
 import {rpc} from "@/lib/rpc";
 import {getErrorMessage} from "../../../shared/errors";
 import {useStateRefresh} from "@/hooks/use-state-refresh";
-import type {Snapshot} from "../../../shared/types/library";
 import {useCallback, useEffect, useRef, useState} from "react";
+import type {Snapshot, Track, TrackActivity} from "../../../shared/types/library";
+
+
+const emptyActivity: ReadonlyMap<number, TrackActivity> = new Map();
 
 
 export function useLibrary() {
@@ -10,6 +13,8 @@ export function useLibrary() {
     const [error, setError] = useState("");
     const [busy, setBusy] = useState(false);
     const [notice, setNotice] = useState("");
+    const [catalogTracks, setCatalogTracks] = useState<Track[]>([]);
+    const [activity, setActivity] = useState<ReadonlyMap<number, TrackActivity>>(emptyActivity);
     const [data, setData] = useState<Snapshot>({
         revision: 0,
         tracks: [],
@@ -31,15 +36,22 @@ export function useLibrary() {
                 revision.current = update.revision;
                 if ("tracks" in update) {
                     setData(update);
+                    setCatalogTracks(update.tracks);
+                    setActivity(emptyActivity);
                     return;
                 }
 
-                const activity = new Map(update.activity.map((track) => [track.id, track]));
+                const delta = new Map(update.activity.map((track) => [track.id, track]));
+                setActivity((previous) => {
+                    const next = new Map(previous);
+                    for (const [id, entry] of delta) next.set(id, entry);
+                    return next;
+                });
                 setData((previous) => ({
                     ...previous,
                     revision: update.revision,
                     tracks: previous.tracks.map((track) => {
-                        const change = activity.get(track.id);
+                        const change = delta.get(track.id);
                         return change ? { ...track, ...change } : track;
                     }),
                 }));
@@ -129,11 +141,13 @@ export function useLibrary() {
         error,
         notice,
         refresh,
+        activity,
         reconcile,
         setError,
         setNotice,
         reportError,
         importFolder,
+        catalogTracks,
         addToPlaylist,
         removeFromPlaylist,
     };

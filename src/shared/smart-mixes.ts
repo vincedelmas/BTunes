@@ -27,7 +27,7 @@ export const smartMixes = [
 ] satisfies { id: string; name: string; sort: TrackSort }[];
 
 
-export function selectSmartMix(view: string, tracks: Track[]) {
+export function selectSmartMix(view: string, tracks: Track[], options?: { sort?: boolean }) {
     const mix = smartMixes.find((item) => item.id === view);
     if (!mix) return tracks;
 
@@ -37,11 +37,12 @@ export function selectSmartMix(view: string, tracks: Track[]) {
         if (view === "history") return track.lastPlayed > 0;
         return true;
     });
-    const sorted = sortTracks(matching, mix.sort);
 
     if (view === "mix:recently-added" || view === "mix:most-played") {
-        return sorted.slice(0, 100);
+        return sortTracks(matching, mix.sort).slice(0, 100);
     }
 
-    return sorted;
+    if (options?.sort === false) return matching;
+
+    return sortTracks(matching, mix.sort);
 }

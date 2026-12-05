@@ -47,7 +47,7 @@ export function App() {
     const [settingsTab, setSettingsTab] = useState<SettingsTab>("library");
     const sidebarLayout = useSidebarLayout(library.data.playlists);
     const [openedCollection, setOpenedCollection] = useState<OpenedCollection>();
-    const collection = useCollection(library.data, library.reportError);
+    const collection = useCollection(library.data, library.reportError, library.catalogTracks, library.activity);
 
     const { audio: audioRef, start, enqueue } = player;
     const { addToPlaylist, removeFromPlaylist, setError } = library;

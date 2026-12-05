@@ -48,4 +48,8 @@ void test("smart mixes rank additions and plays, exclude unplayed songs from cha
     assert.equal(selectSmartMix("history", tracks).at(-1)?.id, 2);
     assert.equal(tracks[0].id, 1);
     assert.equal(tracks.length, 120);
+
+    const unsortedHistory = selectSmartMix("history", tracks, { sort: false });
+    assert.equal(unsortedHistory[0].id, 2);
+    assert.equal(unsortedHistory.at(-1)?.id, 120);
 });

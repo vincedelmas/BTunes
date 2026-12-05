@@ -3,13 +3,15 @@ import {genreChoices} from "../../../shared/genres";
 import {usePreference} from "@/hooks/use-preference";
 import {sortTracks} from "../../../shared/track-sorting";
 import type {CollectionLocation} from "@/types/collection";
-import type {Snapshot, Track} from "../../../shared/types/library";
 import type {TrackSort} from "../../../shared/types/track-sorting";
 import {trackSortSchema} from "../../../shared/schemas/preferences";
 import {duplicateKey, getAlbumArtist, groupAlbums} from "@/lib/music";
 import {selectSmartMix, smartMixes} from "../../../shared/smart-mixes";
+import type {Snapshot, Track, TrackActivity} from "../../../shared/types/library";
 import {useDeferredValue, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState} from "react";
 
+
+const searchHaystacks = new WeakMap<Track, string>();
 
 const viewTitles: Record<string, string> = {
     albums: "Albums",
@@ -20,6 +22,24 @@ const viewTitles: Record<string, string> = {
     android: "Devices",
     downloads: "Downloads",
 };
+
+
+function searchHaystack(track: Track) {
+    let cached = searchHaystacks.get(track);
+    if (cached === undefined) {
+        cached = [track.title, track.artist, track.albumArtist, track.album].join(" ").toLocaleLowerCase();
+        searchHaystacks.set(track, cached);
+    }
+
+    return cached;
+}
+
+
+function isPresortedSmartMix(view: string, sort: TrackSort) {
+    if (view !== "mix:recently-added" && view !== "mix:most-played") return false;
+    const mix = smartMixes.find((item) => item.id === view);
+    return Boolean(mix && mix.sort.field === sort.field && mix.sort.descending === sort.descending);
+}
 
 
 function collectTracks(
@@ -33,6 +53,7 @@ function collectTracks(
     if (view === "settings" || view === "android" || view === "downloads") return [];
 
     const duplicates = new Map<string, number>();
+    const duplicateKeys = new Map<number, string>();
     const playlistMembers = new Set(playlistIds);
     const query = search.trim().toLocaleLowerCase();
     const isPlaylist = view.startsWith("playlist:");
@@ -41,23 +62,31 @@ function collectTracks(
     if (isDuplicates) {
         for (const track of tracks) {
             const key = duplicateKey(track);
+            duplicateKeys.set(track.id, key);
             duplicates.set(key, (duplicates.get(key) ?? 0) + 1);
         }
     }
 
-    const filtered = selectSmartMix(view, tracks).filter((track) => {
-        if (query && ![track.title, track.artist, track.albumArtist, track.album].join(" ").toLocaleLowerCase().includes(query)) return false;
+    const filtered = selectSmartMix(view, tracks, { sort: false }).filter((track) => {
+        if (query && !searchHaystack(track).includes(query)) return false;
         if (artist && getAlbumArtist(track) !== artist) return false;
         if (isPlaylist && !playlistMembers.has(track.id)) return false;
 
-        return !isDuplicates || (duplicates.get(duplicateKey(track)) ?? 0) >= 2;
+        return !isDuplicates || (duplicates.get(duplicateKeys.get(track.id)!) ?? 0) >= 2;
     });
+
+    if (isPresortedSmartMix(view, sort)) return filtered;
 
     return sortTracks(filtered, sort);
 }
 
 
-export function useCollection(data: Snapshot, onError: (error: unknown) => void) {
+export function useCollection(
+    data: Snapshot,
+    onError: (error: unknown) => void,
+    catalogTracks: Track[],
+    activity: ReadonlyMap<number, TrackActivity>,
+) {
     const history = useRef<CollectionLocation[]>([]);
     const future = useRef<CollectionLocation[]>([]);
     const [view, setView] = useState("tracks");
@@ -78,7 +107,10 @@ export function useCollection(data: Snapshot, onError: (error: unknown) => void)
     const [playlistIds, setPlaylistIds] = useState<number[]>([]);
     const [selected, setSelected] = useState<number[]>([]);
 
-    const genres = genreChoices(data.tracks.map((track) => track.genre));
+    const genres = useMemo(
+        () => genreChoices(catalogTracks.map((track) => track.genre)),
+        [catalogTracks],
+    );
     const activePlaylist = data.playlists.find((playlist) => "playlist:" + playlist.id === view);
     const playlistId = activePlaylist?.id;
     const reportPlaylistError = useEffectEvent(onError);
@@ -101,11 +133,36 @@ export function useCollection(data: Snapshot, onError: (error: unknown) => void)
     }, [playlistId, data.playlists]);
 
     const allTracks = data.tracks;
-    // TrackTable compares the array by identity at its uncompiled virtualization boundary.
-    const tracks = useMemo(
-        () => collectTracks(allTracks, view, artist, deferredSearch, playlistIds, sort),
-        [allTracks, view, artist, deferredSearch, playlistIds, sort],
+    const activityAffectsOrder =
+        view === "mix:most-played"
+        || view === "mix:never-played"
+        || view === "history"
+        || sort.field === "plays"
+        || sort.field === "lastPlayed";
+
+    const baseTracks = useMemo(
+        () => (activityAffectsOrder
+            ? []
+            : collectTracks(catalogTracks, view, artist, deferredSearch, playlistIds, sort)),
+        [activityAffectsOrder, catalogTracks, view, artist, deferredSearch, playlistIds, sort],
     );
+
+    // Skip full re-sorting on activity-only updates unless the view or sort depends on plays/lastPlayed.
+    // TrackTable compares the array by identity at its uncompiled virtualization boundary.
+    const tracks = useMemo(() => {
+        if (activityAffectsOrder) {
+            return collectTracks(allTracks, view, artist, deferredSearch, playlistIds, sort);
+        }
+
+        if (!activity.size || !baseTracks.some((track) => activity.has(track.id))) {
+            return baseTracks;
+        }
+
+        return baseTracks.map((track) => {
+            const change = activity.get(track.id);
+            return change ? { ...track, ...change } : track;
+        });
+    }, [activityAffectsOrder, allTracks, activity, baseTracks, view, artist, deferredSearch, playlistIds, sort]);
     const albums = view === "albums" ? groupAlbums(tracks) : [];
     const title = smartMix?.name ?? viewTitles[view] ?? activePlaylist?.name ?? "Playlist";
 
