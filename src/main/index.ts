@@ -1,5 +1,4 @@
 import {join} from "node:path";
-import {pathToFileURL} from "node:url";
 import {MtpClient} from "./services/mtp";
 import {TagService} from "./services/tags";
 import {serveAudio} from "./services/audio";
@@ -20,9 +19,10 @@ import {downloadProcess} from "./services/download-process";
 import {DownloadRepository} from "./repositories/downloads";
 import {StreamVolumeService} from "./services/stream-volume";
 import {version as applicationVersion} from "../../package.json";
+import {CoverService, thumbnailDimensions} from "./services/covers";
 import type {RpcInput, RpcRoutes, StateTopic} from "../shared/types/rpc";
 import {readWindowState, saveWindowState} from "./services/window-state";
-import {app, BrowserWindow, dialog, ipcMain, Menu, net, protocol, screen, shell} from "electron";
+import {app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, protocol, screen, shell} from "electron";
 
 
 app.setName("BTunes");
@@ -126,6 +126,17 @@ void app.whenReady().then(async () => {
     );
 
     service = new LibraryService(repo, join(app.getPath("userData"), "covers"));
+    const covers = new CoverService(service.covers, (data, target) => {
+        const image = nativeImage.createFromBuffer(data);
+        if (image.isEmpty()) return undefined;
+
+        const size = image.getSize();
+        const next = thumbnailDimensions(size.width, size.height, target);
+        if (!next) return undefined;
+
+        const resized = image.resize({ width: next.width, height: next.height, quality: "good" }).toJPEG(85);
+        return resized.length ? resized : undefined;
+    });
     const downloadRepo = new DownloadRepository(repo.db);
     const tools = new DownloadTools(join(app.getPath("userData"), "download-tools"), () => downloads.changed());
     const artwork = new ArtworkService(fetch, () => tools.ffmpeg());
@@ -392,15 +403,8 @@ void app.whenReady().then(async () => {
             }
         }
 
-        if (url.hostname === "cover" && /^[a-f0-9]{64}$/.test(url.pathname.slice(1))) {
-            const path = join(service.covers, url.pathname.slice(1));
-            return net.fetch(pathToFileURL(path).href).then((response) => {
-                if (!response.ok) return response;
-
-                const headers = new Headers(response.headers);
-                headers.set("Cache-Control", "private, max-age=31536000, immutable");
-                return new Response(response.body, { status: response.status, headers });
-            }).catch(() => new Response("Cover not found", { status: 404 }));
+        if (url.hostname === "cover") {
+            return covers.serve(url, request).catch(() => new Response("Cover not found", { status: 404 }));
         }
 
         return new Response("Not found", { status: 404 });

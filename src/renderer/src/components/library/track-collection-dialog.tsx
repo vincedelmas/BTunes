@@ -69,7 +69,10 @@ export function TrackCollectionDialog({ artistName, genres, tracks, playlists, a
                 <DialogHeader className="shrink-0 bg-linear-to-br from-primary/10 to-card p-6">
                     <div className="flex items-center gap-5">
                         <div className="shrink-0 [&_.cover]:size-24 [&_.cover]:rounded-lg">
-                            <Cover track={first}/>
+                            <Cover
+                                size={384}
+                                track={first}
+                            />
                         </div>
                         <div className="min-w-0 flex-1">
                             <p className="mb-2 text-xs font-medium text-muted-foreground">

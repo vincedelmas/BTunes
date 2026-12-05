@@ -3,6 +3,7 @@ import {randomUUID} from "node:crypto";
 import {fileHash} from "./file-hash.ts";
 import type {BigIntStats} from "node:fs";
 import {parseFile} from "music-metadata";
+import {imageExtension} from "./covers.ts";
 import {execFile} from "node:child_process";
 import type {LibraryService} from "./library";
 import {tagFields} from "../../shared/tags.ts";
@@ -38,45 +39,6 @@ const pictureExtensions: Record<string, ReadonlySet<string>> = {
 const pictureTypeAliases: Record<string, string> = {
     "32x32 pixels 'file icon' (PNG only)": "32x32 pixels 'file icon'",
 };
-
-
-function imageExtension(data: Uint8Array): string | undefined {
-    if (data.length >= 3 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) {
-        return "jpg";
-    }
-
-    if (
-        data.length >= 8
-        && data[0] === 0x89 && data[1] === 0x50 && data[2] === 0x4e && data[3] === 0x47
-        && data[4] === 0x0d && data[5] === 0x0a && data[6] === 0x1a && data[7] === 0x0a
-    ) {
-        return "png";
-    }
-
-    if (
-        data.length >= 6
-        && data[0] === 0x47 && data[1] === 0x49 && data[2] === 0x46 && data[3] === 0x38
-        && (data[4] === 0x37 || data[4] === 0x39) && data[5] === 0x61
-    ) {
-        return "gif";
-    }
-
-    if (data.length >= 2 && data[0] === 0x42 && data[1] === 0x4d) {
-        return "bmp";
-    }
-
-    if (
-        data.length >= 4
-        && (
-            (data[0] === 0x49 && data[1] === 0x49 && data[2] === 0x2a && data[3] === 0x00)
-            || (data[0] === 0x4d && data[1] === 0x4d && data[2] === 0x00 && data[3] === 0x2a)
-        )
-    ) {
-        return "tif";
-    }
-
-    return undefined;
-}
 
 
 function isKilledProcessError(error: unknown) {

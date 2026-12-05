@@ -44,6 +44,7 @@ export function ArtworkPicker({ track, query, selected, disabled, onSelect }: Ar
         >
             <div className="row-span-2 [&_.cover]:size-16">
                 <Cover
+                    size={384}
                     track={track}
                     source={selected?.thumbnail}
                 />

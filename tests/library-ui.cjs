@@ -1,8 +1,8 @@
-const {app, net} = require("electron");
+const {app, nativeImage, net} = require("electron");
 const {DatabaseSync} = require("node:sqlite");
 const {drizzle} = require("drizzle-orm/node-sqlite");
 const {migrate} = require("drizzle-orm/node-sqlite/migrator");
-const {mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, statSync} = require("node:fs");
+const {existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, statSync} = require("node:fs");
 const {join} = require("node:path");
 const {tmpdir} = require("node:os");
 const childProcess = require("node:child_process");
@@ -47,7 +47,7 @@ execFileSync("ffmpeg", [
 ]);
 
 const coverImage = join(profile, "cover.jpg");
-execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "color=c=teal:s=32x32", "-frames:v", "1", coverImage]);
+execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "color=c=teal:s=240x240", "-frames:v", "1", coverImage]);
 global.fetch = async (input) => {
     const url = new URL(input instanceof Request ? input.url : input.toString());
     if (url.hostname === "itunes.apple.com") return Response.json({
@@ -579,10 +579,21 @@ app.on("browser-window-created", (_, win) => {
                 return cover;
             })()`, true);
             const response = await net.fetch('btunes://cover/' + cover);
-            if (!response.ok || response.headers.get('Cache-Control') !== 'private, max-age=31536000, immutable') {
-                throw new Error('Content-addressed artwork did not return immutable cache headers');
+            if (!response.ok || response.headers.get('Cache-Control') !== 'private, max-age=31536000, immutable' || !response.headers.get('Content-Type')?.startsWith('image/')) {
+                throw new Error('Content-addressed artwork did not return immutable image headers');
             }
             await response.arrayBuffer();
+            const thumbResponse = await net.fetch('btunes://cover/' + cover + '?w=96');
+            if (!thumbResponse.ok || thumbResponse.headers.get('Cache-Control') !== 'private, max-age=31536000, immutable' || thumbResponse.headers.get('Content-Type') !== 'image/jpeg') {
+                throw new Error('Thumbnail artwork did not return immutable JPEG headers');
+            }
+            const thumbSize = nativeImage.createFromBuffer(Buffer.from(await thumbResponse.arrayBuffer())).getSize();
+            if (thumbSize.width !== 96 || thumbSize.height !== 96) {
+                throw new Error(`Expected 96x96 thumbnail, received ${thumbSize.width}x${thumbSize.height}`);
+            }
+            if (!existsSync(join(profile, 'covers', cover + '-96.jpg'))) {
+                throw new Error('Resized thumbnail was not written to the cover cache directory');
+            }
             const savedMetadata = JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-show_streams', '-of', 'json', source], {encoding: 'utf8'}));
             if (!savedMetadata.streams.some(stream => stream.disposition?.attached_pic === 1)) throw new Error('Online artwork was not embedded in the audio file');
             await win.webContents.executeJavaScript(`(async () => {

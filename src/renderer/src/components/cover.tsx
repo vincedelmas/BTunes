@@ -7,20 +7,24 @@ interface CoverProps {
     track?: Track;
     large?: boolean;
     source?: string;
+    size?: 96 | 384;
 }
 
 
-export function Cover({ track, large = false, source }: CoverProps) {
+export function Cover({ track, large = false, source, size }: CoverProps) {
+    const width = size ?? (large ? 384 : 96);
+    const imageSource = source ?? (track?.cover ? `btunes://cover/${track.cover}?w=${width}` : undefined);
+
     return (
         <div
             className={cn("cover size-[42px] rounded-md bg-secondary flex items-center justify-center shrink-0 overflow-hidden text-muted-foreground", large && "cover-large w-full h-auto aspect-square bg-linear-to-br from-secondary to-card")}
         >
-            {source || track?.cover ? (
+            {imageSource ? (
                 <img
                     loading="lazy"
                     decoding="async"
+                    src={imageSource}
                     className="size-full object-cover"
-                    src={source ?? "btunes://cover/" + track?.cover}
                     alt={(track?.album ?? "Selected") + " album artwork"}
                 />
             ) : (

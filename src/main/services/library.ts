@@ -196,10 +196,28 @@ export class LibraryService {
 
             const referenced = new Set(this.repo.coverHashes());
             if (!this.repo.checkpoint()) return;
+            const staleThumbBefore = Date.now() - 60_000;
             for (const entry of entries) {
-                if (!entry.isFile() || referenced.has(entry.name)) continue;
-                if (/^[a-f0-9]{64}$|^\.cover-[a-f0-9-]{36}\.tmp$/.test(entry.name)) {
+                if (!entry.isFile()) continue;
+
+                const coverMatch = /^([a-f0-9]{64})(?:-\d+\.jpg)?$/.exec(entry.name);
+                if (coverMatch) {
+                    if (!referenced.has(coverMatch[1])) {
+                        await rm(join(this.covers, entry.name), { force: true });
+                    }
+                    continue;
+                }
+
+                if (/^\.cover-[a-f0-9-]{36}\.tmp$/.test(entry.name)) {
                     await rm(join(this.covers, entry.name), { force: true });
+                    continue;
+                }
+
+                if (/^\.thumb-[a-f0-9-]{36}\.tmp$/.test(entry.name)) {
+                    const info = await stat(join(this.covers, entry.name)).catch(() => undefined);
+                    if (info && info.mtimeMs < staleThumbBefore) {
+                        await rm(join(this.covers, entry.name), { force: true });
+                    }
                 }
             }
         }).catch((error: unknown) => console.warn("Could not prune library covers:", error));

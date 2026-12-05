@@ -66,6 +66,7 @@ export function CoverSearch({ query, track, selected, disabled, onSelect, trigge
                 >
                     <div className="shrink-0 [&_.cover]:size-16 [&_.cover]:rounded-lg">
                         <Cover
+                            size={384}
                             track={track}
                             source={selected?.thumbnail}
                         />

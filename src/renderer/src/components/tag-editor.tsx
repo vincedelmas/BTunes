@@ -118,6 +118,7 @@ export function TagEditor({ genres, tracks, onClose, onSaved }: TagEditorProps) 
                         className="tag-summary flex items-center gap-[18px] pb-6 [&_.cover]:w-18 [&_.cover]:h-18 [&_.cover]:rounded-[10px] [&_.cover]:shadow-[0_6px_20px_#0005]"
                     >
                         <Cover
+                            size={384}
                             track={first}
                             source={artwork?.thumbnail}
                         />

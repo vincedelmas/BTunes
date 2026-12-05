@@ -164,12 +164,16 @@ void test("shared artwork is written once and reconciliation prunes only unrefer
         assert.equal((await stat(cover)).mtimeMs, 1000000, "Reindexing a shared cover should reuse the cached file");
 
         const orphan = "f".repeat(64);
+        const thumbnail = `${hash}-96.jpg`;
+        const orphanThumbnail = `${orphan}-384.jpg`;
+        await writeFile(join(covers, thumbnail), "thumb");
         await writeFile(join(covers, orphan), "orphan");
+        await writeFile(join(covers, orphanThumbnail), "orphan-thumb");
         await writeFile(join(covers, "other.txt"), "unmanaged");
 
         await rm(first);
         await library.reconcile();
-        assert.deepEqual((await readdir(covers)).sort(), [hash, "other.txt"].sort());
+        assert.deepEqual((await readdir(covers)).sort(), [hash, thumbnail, "other.txt"].sort());
 
         await rm(second);
         await library.reconcile();

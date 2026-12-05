@@ -29,7 +29,10 @@ export function SidebarNowPlaying({ current, playlists, actions, expanded, onTog
                 aria-label="Locate current song in library"
                 className="mx-auto block rounded-lg outline-none focus-visible:outline-none [&_.cover]:size-[clamp(40px,calc(100vh-684px-var(--sidebar-pin-space,0px)),208px)] [&_.cover]:max-w-full [&_.cover]:rounded-lg"
             >
-                <Cover track={current}/>
+                <Cover
+                    size={384}
+                    track={current}
+                />
             </button>
             <div className="min-w-0 px-1">
                 <p
