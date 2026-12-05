@@ -5,7 +5,7 @@ import {userAgent} from "./http-user-agent.ts";
 import {createHash, randomUUID} from "node:crypto";
 import {getErrorMessage} from "../../shared/errors.ts";
 import type {ToolStatus} from "../../shared/types/downloads.ts";
-import {access, chmod, mkdir, readdir, readFile, rename, rm, writeFile} from "node:fs/promises";
+import {access, chmod, mkdir, open, readdir, readFile, rename, rm, writeFile} from "node:fs/promises";
 import {releaseSchema, toolManifestSchema, toolVersionSchema} from "../../shared/schemas/downloads.ts";
 
 const execute = promisify(execFile);
@@ -115,18 +115,33 @@ export class DownloadTools {
                     if (url.protocol !== "https:" || url.hostname !== "github.com" || !url.pathname.startsWith("/" + spec.repo + "/releases/download/")) throw new Error("Invalid download tool source.");
                     const result = await fetch(url, { signal: AbortSignal.any([this.controller.signal, AbortSignal.timeout(180000)]) });
                     if (!result.ok || !result.body) throw new Error("Could not download " + name);
-                    const chunks: Buffer[] = [];
+                    const expectedDigest = asset.digest?.startsWith("sha256:") ? asset.digest.slice(7) : undefined;
+                    const hash = expectedDigest ? createHash("sha256") : undefined;
+                    const binaryPath = join(staging, binary);
+                    const handle = await open(binaryPath, "w");
                     let size = 0;
-                    for await (const chunk of result.body) {
-                        size += chunk.length;
-                        if (size > asset.size || size > 250 * 1024 * 1024) throw new Error("Tool download exceeded its advertised size.");
-                        chunks.push(Buffer.from(chunk));
+                    try {
+                        for await (const chunk of result.body) {
+                            size += chunk.byteLength;
+                            if (size > asset.size || size > 250 * 1024 * 1024) {
+                                throw new Error("Tool download exceeded its advertised size.");
+                            }
+                            hash?.update(chunk);
+                            let offset = 0;
+                            while (offset < chunk.byteLength) {
+                                const { bytesWritten } = await handle.write(chunk, offset, chunk.byteLength - offset);
+                                offset += bytesWritten;
+                            }
+                        }
                     }
-                    const data = Buffer.concat(chunks);
+                    finally {
+                        await handle.close();
+                    }
                     if (size !== asset.size) throw new Error("Incomplete download: " + name);
-                    if (asset.digest?.startsWith("sha256:") && createHash("sha256").update(data).digest("hex") !== asset.digest.slice(7)) throw new Error("Download tool checksum mismatch.");
-                    await writeFile(join(staging, binary), data);
-                    if (!binary.endsWith(".txt")) await chmod(join(staging, binary), 0o755);
+                    if (expectedDigest && hash!.digest("hex") !== expectedDigest) {
+                        throw new Error("Download tool checksum mismatch.");
+                    }
+                    if (!binary.endsWith(".txt")) await chmod(binaryPath, 0o755);
                 }
                 await execute(join(staging, spec.key), [spec.key === "yt-dlp" ? "--version" : "-version"], { timeout: 15000 });
                 const target = join(parent, release.tag_name);

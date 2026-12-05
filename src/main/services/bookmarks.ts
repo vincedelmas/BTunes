@@ -18,8 +18,8 @@ export async function readBookmarkFolders(path: string) {
     const folders: BookmarkFolder[] = [];
     const nodes = new Map<string, BookmarkNode>();
     const pending = Object.values(data.roots).map((node) => ({ node, parent: "" }));
-    while (pending.length) {
-        const { node, parent } = pending.shift()!;
+    for (let index = 0; index < pending.length; index++) {
+        const { node, parent } = pending[index];
         if (!node || typeof node !== "object") throw new Error("Invalid bookmark node.");
         const label = parent ? parent + " / " + (node.name ?? "Folder") : node.name ?? "Bookmarks";
         if (node.type === "folder" && typeof node.id === "string") {
@@ -42,8 +42,8 @@ export async function scanBookmarks(settings: DownloaderSettings): Promise<Downl
     const pattern = compileBookmarkPattern(settings.namePattern);
     const pending = [...(selected.children ?? [])];
     const items = new Map<string, DownloadItem>();
-    while (pending.length) {
-        const node = pending.shift()!;
+    for (let index = 0; index < pending.length; index++) {
+        const node = pending[index];
         if (node.children) {
             pending.push(...node.children);
             continue;
