@@ -1,9 +1,7 @@
 import {usePlayer} from "@/hooks/use-player";
 import {Button} from "@/components/ui/button";
 import {useLibrary} from "@/hooks/use-library";
-import {useEffect, useRef, useState} from "react";
 import {AppNotice} from "@/components/app-notice";
-import {TagEditor} from "@/components/tag-editor";
 import type {SettingsTab} from "@/types/settings";
 import {Sidebar} from "@/components/library/sidebar";
 import {useAppearance} from "@/hooks/use-appearance";
@@ -12,24 +10,28 @@ import {albumKey, getAlbumArtist} from "@/lib/music";
 import {useAppUpdates} from "@/hooks/use-app-updates";
 import {useItemReveal} from "@/hooks/use-item-reveal";
 import type {Track} from "../../shared/types/library";
-import {SettingsPage} from "@/components/settings-page";
 import type {TrackActions} from "@/types/track-actions";
 import {PlayerBar} from "@/components/player/player-bar";
 import type {OpenedCollection} from "@/types/collection";
 import {useMediaSession} from "@/hooks/use-media-session";
-import {QueuePanel} from "@/components/player/queue-panel";
 import {useAudioAnalyser} from "@/hooks/use-audio-analyser";
 import {useSidebarLayout} from "@/hooks/use-sidebar-layout";
-import {DevicesPage} from "@/components/devices/devices-page";
 import {LibraryPage} from "@/components/library/library-page";
 import {Alert, AlertDescription} from "@/components/ui/alert";
 import {usePlaybackFollow} from "@/hooks/use-playback-follow";
 import {useMouseNavigation} from "@/hooks/use-mouse-navigation";
+import {lazy, Suspense, useEffect, useRef, useState} from "react";
 import {LibrarySearch} from "@/components/library/library-search";
-import {DownloadsPage} from "@/components/downloads/downloads-page";
 import {UpdateNotification} from "@/components/update-notification";
 import {SoundVisualizer} from "@/components/player/sound-visualizer";
-import {TrackCollectionDialog} from "@/components/library/track-collection-dialog";
+
+
+const TagEditor = lazy(() => import("@/components/tag-editor").then((module) => ({ default: module.TagEditor })));
+const SettingsPage = lazy(() => import("@/components/settings-page").then((module) => ({ default: module.SettingsPage })));
+const QueuePanel = lazy(() => import("@/components/player/queue-panel").then((module) => ({ default: module.QueuePanel })));
+const DevicesPage = lazy(() => import("@/components/devices/devices-page").then((module) => ({ default: module.DevicesPage })));
+const DownloadsPage = lazy(() => import("@/components/downloads/downloads-page").then((module) => ({ default: module.DownloadsPage })));
+const TrackCollectionDialog = lazy(() => import("@/components/library/track-collection-dialog").then((module) => ({ default: module.TrackCollectionDialog })));
 
 
 export function App() {
@@ -171,23 +173,25 @@ export function App() {
     function renderPage() {
         if (view === "settings") {
             return (
-                <SettingsPage
-                    updates={updates}
-                    tab={settingsTab}
-                    analyser={analyser}
-                    busy={library.busy}
-                    error={library.error}
-                    appearance={appearance}
-                    playing={player.playing}
-                    onTabChange={setSettingsTab}
-                    sidebarLayout={sidebarLayout}
-                    folders={library.data.folders}
-                    onAppearanceChange={setAppearance}
-                    playlists={library.data.playlists}
-                    songCount={library.data.tracks.length}
-                    onImport={() => void library.importFolder()}
-                    onRefresh={() => void library.reconcile().catch(library.reportError)}
-                />
+                <Suspense fallback={null}>
+                    <SettingsPage
+                        updates={updates}
+                        tab={settingsTab}
+                        analyser={analyser}
+                        busy={library.busy}
+                        error={library.error}
+                        appearance={appearance}
+                        playing={player.playing}
+                        onTabChange={setSettingsTab}
+                        sidebarLayout={sidebarLayout}
+                        folders={library.data.folders}
+                        onAppearanceChange={setAppearance}
+                        playlists={library.data.playlists}
+                        songCount={library.data.tracks.length}
+                        onImport={() => void library.importFolder()}
+                        onRefresh={() => void library.reconcile().catch(library.reportError)}
+                    />
+                </Suspense>
             );
         }
 
@@ -195,23 +199,25 @@ export function App() {
             return (
                 <div className="content flex min-h-0 flex-1 flex-col overflow-hidden px-5 pb-3 pt-5">
                     {feedback}
-                    {view === "downloads" ? (
-                        <DownloadsPage
-                            query={search}
-                            genres={genres}
-                            visualizer={visualizer}
-                            onSaved={library.refresh}
-                            searchControl={searchControl}
-                            onSettings={() => showSettings("downloads")}
-                        />
-                    ) : (
-                        <DevicesPage
-                            query={search}
-                            playlists={library.data.playlists}
-                            visualizer={visualizer}
-                            searchControl={searchControl}
-                        />
-                    )}
+                    <Suspense fallback={null}>
+                        {view === "downloads" ? (
+                            <DownloadsPage
+                                query={search}
+                                genres={genres}
+                                visualizer={visualizer}
+                                onSaved={library.refresh}
+                                searchControl={searchControl}
+                                onSettings={() => showSettings("downloads")}
+                            />
+                        ) : (
+                            <DevicesPage
+                                query={search}
+                                playlists={library.data.playlists}
+                                visualizer={visualizer}
+                                searchControl={searchControl}
+                            />
+                        )}
+                    </Suspense>
                 </div>
             );
         }
@@ -271,10 +277,12 @@ export function App() {
                 />
             </main>
             {showQueue && (
-                <QueuePanel
-                    player={player}
-                    onClose={() => setShowQueue(false)}
-                />
+                <Suspense fallback={null}>
+                    <QueuePanel
+                        player={player}
+                        onClose={() => setShowQueue(false)}
+                    />
+                </Suspense>
             )}
             <PlayerBar
                 player={player}
@@ -284,27 +292,31 @@ export function App() {
                 onQueue={() => setShowQueue(!showQueue)}
             />
             {openedCollectionTracks.length > 0 && (
-                <TrackCollectionDialog
-                    genres={genres}
-                    actions={actions}
-                    currentId={current?.id}
-                    playing={player.playing}
-                    onSaved={library.refresh}
-                    tracks={openedCollectionTracks}
-                    playlists={library.data.playlists}
-                    artistName={openedCollection?.artistName}
-                    onClose={() => setOpenedCollection(undefined)}
-                    key={openedCollection?.artistName ?? albumKey(openedCollectionTracks[0])}
-                />
+                <Suspense fallback={null}>
+                    <TrackCollectionDialog
+                        genres={genres}
+                        actions={actions}
+                        currentId={current?.id}
+                        playing={player.playing}
+                        onSaved={library.refresh}
+                        tracks={openedCollectionTracks}
+                        playlists={library.data.playlists}
+                        artistName={openedCollection?.artistName}
+                        onClose={() => setOpenedCollection(undefined)}
+                        key={openedCollection?.artistName ?? albumKey(openedCollectionTracks[0])}
+                    />
+                </Suspense>
             )}
             {editing && (
-                <TagEditor
-                    genres={genres}
-                    tracks={editing}
-                    onSaved={library.refresh}
-                    onClose={() => setEditing(undefined)}
-                    key={editing.map((track) => track.id).join(",")}
-                />
+                <Suspense fallback={null}>
+                    <TagEditor
+                        genres={genres}
+                        tracks={editing}
+                        onSaved={library.refresh}
+                        onClose={() => setEditing(undefined)}
+                        key={editing.map((track) => track.id).join(",")}
+                    />
+                </Suspense>
             )}
             <UpdateNotification
                 updates={updates}

@@ -15,6 +15,7 @@ const commonJsOutput = {
 export default defineConfig({
     main: {
         build: {
+            minify: true,
             externalizeDeps: true,
             rolldownOptions: {
                 external: ["node:sqlite"],
@@ -24,6 +25,7 @@ export default defineConfig({
     },
     preload: {
         build: {
+            minify: true,
             externalizeDeps: true,
             rolldownOptions: {
                 output: commonJsOutput,
@@ -32,6 +34,9 @@ export default defineConfig({
     },
     renderer: {
         publicDir: resolve("resources"),
+        build: {
+            minify: true,
+        },
         optimizeDeps: {
             include: ["@base-ui/react/tabs"],
         },

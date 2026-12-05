@@ -1,16 +1,18 @@
 import {cn} from "@/lib/utils";
 import {Settings} from "lucide-react";
-import {Fragment, useState} from "react";
 import type {CSSProperties} from "react";
 import {Button} from "@/components/ui/button";
 import type {SidebarLayout} from "@/types/sidebar";
 import type {TrackActions} from "@/types/track-actions";
+import {Fragment, lazy, Suspense, useState} from "react";
 import {smartMixes} from "../../../../shared/smart-mixes";
 import {PlaylistItem} from "@/components/library/playlist-item";
-import {PlaylistBrowser} from "@/components/library/playlist-browser";
 import type {Snapshot, Track} from "../../../../shared/types/library";
 import {SidebarNowPlaying} from "@/components/player/sidebar-now-playing";
 import {navigationGroups, navigationItems} from "@/lib/sidebar-navigation";
+
+
+const PlaylistBrowser = lazy(() => import("@/components/library/playlist-browser").then((module) => ({ default: module.PlaylistBrowser })));
 
 
 interface SidebarProps {
@@ -84,16 +86,18 @@ export function Sidebar({ data, view, layout, genres, current, artworkExpanded, 
                 </Button>
             </div>
             {playlistsOpen ? (
-                <PlaylistBrowser
-                    view={view}
-                    layout={layout}
-                    genres={genres}
-                    onError={onError}
-                    onRefresh={onRefresh}
-                    onNavigate={onNavigate}
-                    playlists={data.playlists}
-                    onBack={() => setPlaylistsOpen(false)}
-                />
+                <Suspense fallback={<div className="min-h-0 flex-1"/>}>
+                    <PlaylistBrowser
+                        view={view}
+                        layout={layout}
+                        genres={genres}
+                        onError={onError}
+                        onRefresh={onRefresh}
+                        onNavigate={onNavigate}
+                        playlists={data.playlists}
+                        onBack={() => setPlaylistsOpen(false)}
+                    />
+                </Suspense>
             ) : (
                 <div className="min-h-0 flex-1 overflow-y-auto">
                     <nav
