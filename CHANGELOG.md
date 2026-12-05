@@ -1,5 +1,28 @@
 # Changelog
 
+## [1.4.4](https://github.com/vincedelmas/BTunes/compare/v1.4.3...v1.4.4) (2026-12-05)
+
+
+### Bug Fixes
+
+* **tags:** re-attach mislabeled embedded artwork on save ([b78d7d1](https://github.com/vincedelmas/BTunes/commit/b78d7d14dd4ae5d512b4b76304792cc11deb32fc))
+
+
+### Performance Improvements
+
+* **build:** enable minification and lazy-load secondary views ([bb6cd4a](https://github.com/vincedelmas/BTunes/commit/bb6cd4a011640e8d04c487e3f54d1754a9b575ac))
+* **covers:** serve resized disk-cached thumbnails with explicit Content-Type ([4570912](https://github.com/vincedelmas/BTunes/commit/45709122dd3c7c1bb987506f447ad22cc37dc66b))
+* **downloads:** stream tool downloads to disk and use index cursor for bookmark scans ([cec320b](https://github.com/vincedelmas/BTunes/commit/cec320b6b5c7b5cec1f9715fb8a34b82ca9a1f72))
+* **library:** add SQLite indexes, batch deletes, throttle scan notifications, and cache covers ([d3d1b08](https://github.com/vincedelmas/BTunes/commit/d3d1b0845dcc940d6ebdc2a01ae86b5b3a2fb6fc))
+* **library:** skip unchanged watcher re-indexing and spurious reloads ([7a96ff8](https://github.com/vincedelmas/BTunes/commit/7a96ff8892f0606dcaf23c81dce9aacbe1d7e33f))
+* **main:** defer background startup work and lazy-load heavy modules ([778366d](https://github.com/vincedelmas/BTunes/commit/778366dd905f606fc35944169a845b89d2d50e0e))
+* **player:** coalesce volume scrubbing and write to cached audio streams ([3fc3b0e](https://github.com/vincedelmas/BTunes/commit/3fc3b0ee1971ef6960491dae3e8f3badcee784ba))
+* **renderer:** fix React Compiler bailouts via Babel 7 pin and hook cleanups ([805ce03](https://github.com/vincedelmas/BTunes/commit/805ce0330e1e797de6c5267d79bd376af0b2e218))
+* **renderer:** keep navigation callbacks stable across search keystrokes ([21cbe96](https://github.com/vincedelmas/BTunes/commit/21cbe96892e4bc3053b6602f07d98e0817ebf3d5))
+* **renderer:** share single context menu and memoize virtualized lists ([e549759](https://github.com/vincedelmas/BTunes/commit/e549759e2c4048d7a6ed4377d9e0fdcba7e6f41c))
+* **renderer:** skip redundant collection sorting, batch visualizer drawing, and defer downloads tab ([070e7d0](https://github.com/vincedelmas/BTunes/commit/070e7d0a62bc1d65af6115229ed65a1035c4baeb))
+* **tags:** parallelize batch tag saves and reuse parsed metadata ([9b61627](https://github.com/vincedelmas/BTunes/commit/9b6162782fa3ed3012e6de77476dccacff6066c7))
+
 ## [1.4.3](https://github.com/vincedelmas/BTunes/compare/v1.4.2...v1.4.3) (2026-11-21)
 
 
