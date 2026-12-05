@@ -15,6 +15,16 @@ import {appendFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile} from "node
 
 const run = promisify(execFile);
 
+function readComment(metadata: Awaited<ReturnType<typeof parseFile>>) {
+    const common = metadata.common.comment?.[0]?.text;
+    if (common !== undefined) return common;
+
+    // FFmpeg 6.x encodes bare `-metadata comment=...` as TXXX:comment instead of COMM.
+    const frames = Object.values(metadata.native).flat();
+    const custom = frames.find((tag) => tag.id === "TXXX:comment");
+    return typeof custom?.value === "string" ? custom.value : undefined;
+}
+
 function decodeSynchsafe(buffer: Buffer, offset: number) {
     return (buffer[offset] << 21) | (buffer[offset + 1] << 14) | (buffer[offset + 2] << 7) | buffer[offset + 3];
 }
@@ -526,7 +536,7 @@ void test("tag edits repair mislabeled MP3 and FLAC embedded artwork without cha
         assert.equal(mp3After.common.albumartist, "The Eagles");
         assert.equal(mp3After.common.title, "Life In The Fast Lane");
         assert.equal(mp3After.common.album, "Hotel California");
-        assert.equal(mp3After.common.comment?.[0]?.text, "Keep this comment");
+        assert.equal(readComment(mp3After), "Keep this comment");
         assert.equal(mp3After.common.picture?.length, 1);
         assert.equal(mp3After.common.picture?.[0].format, "image/jpeg");
         assert.equal(mp3After.common.picture?.[0].type, "Cover (front)");
