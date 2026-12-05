@@ -27,23 +27,21 @@ export function useAppUpdates(): AppUpdateController {
         setConnectionError("");
     }, (error) => setConnectionError(getErrorMessage(error)));
 
-    async function run(method: "updates.check" | "updates.download" | "updates.install") {
-        if (running.current) return;
+    function run(method: "updates.check" | "updates.download" | "updates.install") {
+        if (running.current) return Promise.resolve();
 
         running.current = true;
         setPending(true);
         setOperationError("");
 
-        try {
-            await rpc(method, undefined);
-        }
-        catch (error) {
-            if (mounted.current) setOperationError(getErrorMessage(error));
-        }
-        finally {
-            running.current = false;
-            if (mounted.current) setPending(false);
-        }
+        return rpc(method, undefined)
+            .catch((error: unknown) => {
+                if (mounted.current) setOperationError(getErrorMessage(error));
+            })
+            .finally(() => {
+                running.current = false;
+                if (mounted.current) setPending(false);
+            });
     }
 
     async function dismiss() {
