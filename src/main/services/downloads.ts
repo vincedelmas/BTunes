@@ -1,12 +1,10 @@
 import {fileHash} from "./file-hash.ts";
-import {parseFile} from "music-metadata";
 import {scanBookmarks} from "./bookmarks.ts";
 import {tagArguments} from "./tag-arguments.ts";
 import type {LibraryService} from "./library.ts";
 import type {ArtworkService} from "./artwork.ts";
 import {FileImportService} from "./file-import.ts";
 import {downloadProcess} from "./download-process.ts";
-import {pictureHashes, readTags} from "./metadata.ts";
 import {getErrorMessage} from "../../shared/errors.ts";
 import {safeFilename} from "../../shared/filenames.ts";
 import {DownloadMetadata} from "./download-metadata.ts";
@@ -15,6 +13,7 @@ import {coverSearchQuery} from "../../shared/artwork.ts";
 import {basename, dirname, join, resolve} from "node:path";
 import {tagPatchFieldsSchema} from "../../shared/schemas/tags.ts";
 import type {DownloadRepository} from "../repositories/downloads.ts";
+import {parseAudioFile, pictureHashes, readTags} from "./metadata.ts";
 import {mkdir, mkdtemp, readFile, rm, stat, writeFile} from "node:fs/promises";
 import type {DownloadRunner, DownloadToolProvider} from "../types/downloads.ts";
 import type {DownloadItem, DownloadSnapshot, DownloaderSettings} from "../../shared/types/downloads.ts";
@@ -340,7 +339,7 @@ export class DownloaderService {
                 const prepared = join(stage, filename);
                 args.push("-map_metadata", "-1", "-c", "copy", ...tagArguments(tags), "-metadata", "comment=" + item.url, "-f", "mp3", prepared);
                 await this.run(tools.ffmpeg, args, new AbortController().signal);
-                const metadata = await parseFile(prepared);
+                const metadata = await parseAudioFile(prepared);
                 if (artworkHash && pictureHashes(metadata.common.picture)[0] !== artworkHash) throw new Error("Could not verify the embedded cover.");
                 const written = readTags(metadata);
                 for (const [key, value] of Object.entries(tags)) {

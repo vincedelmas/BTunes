@@ -1,5 +1,18 @@
 import {createHash} from "node:crypto";
-import type {IAudioMetadata} from "music-metadata";
+import type {IAudioMetadata, IOptions} from "music-metadata";
+
+
+let metadataModule: Promise<typeof import("music-metadata")> | undefined;
+
+
+export async function parseAudioFile(path: string, options?: IOptions): Promise<IAudioMetadata> {
+    metadataModule ??= import("music-metadata").catch((error: unknown) => {
+        metadataModule = undefined;
+        throw error;
+    });
+    const { parseFile } = await metadataModule;
+    return parseFile(path, options);
+}
 
 
 export function readTags(metadata: IAudioMetadata) {

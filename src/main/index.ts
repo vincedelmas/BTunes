@@ -2,11 +2,11 @@ import {join} from "node:path";
 import {MtpClient} from "./services/mtp";
 import {TagService} from "./services/tags";
 import {serveAudio} from "./services/audio";
-import electronUpdater from "electron-updater";
 import {downloadRoutes} from "./rpc/downloads";
 import {rpcSchemas} from "../shared/schemas/rpc";
 import {ArtworkService} from "./services/artwork";
 import {LibraryService} from "./services/library";
+import type {MediaState} from "../shared/types/media";
 import {DownloaderService} from "./services/downloads";
 import {fileDropMenu} from "./services/file-drop-menu";
 import {AppUpdateService} from "./services/app-updates";
@@ -76,7 +76,7 @@ if (!ownsProfile) app.quit();
 let quitting = false;
 let shutdownComplete = false;
 let installingUpdate = false;
-let updates: AppUpdateService;
+let updates: AppUpdateService | undefined;
 let service: LibraryService;
 let devices: DeviceSyncService;
 let downloads: DownloaderService;
@@ -148,32 +148,65 @@ void app.whenReady().then(async () => {
     devices = new DeviceSyncService(repo, new MtpClient(), () => notify("devices"));
     const tags = new TagService(service, join(app.getPath("userData"), "tag-backups"), () => tools.ffmpeg());
 
-    await Promise.all([
+    const toolsReady = trackWrite(
         tools.pruneInactive().catch((error: unknown) => console.warn("Could not prune download tools:", error)),
+    );
+    const tagsReady = trackWrite(
         tags.removeCompletedBackups().catch((error: unknown) => console.warn("Could not prune tag backups:", error)),
-    ]);
+    );
+
+    const updatesEnabled = app.isPackaged && process.platform === "linux" && process.arch === "x64" && Boolean(process.env.APPIMAGE);
+    const updateVersion = app.isPackaged ? app.getVersion() : applicationVersion;
+    let updatesReady: Promise<AppUpdateService> | undefined;
+
+    function loadUpdates() {
+        updatesReady ??= (async () => {
+            const adapter = updatesEnabled ? (await import("electron-updater")).default.autoUpdater : undefined;
+            const updater = new AppUpdateService({
+                adapter,
+                version: updateVersion,
+                enabled: updatesEnabled,
+                changed: () => notify("updates"),
+                stateFile: join(app.getPath("userData"), "app-updates.json"),
+                beforeInstall: async () => {
+                    await Promise.allSettled(pendingWrites);
+                    await closeBackgroundServices();
+                },
+            });
+            updates = updater;
+            if (quitting) updater.close();
+            return updater;
+        })().catch((error: unknown) => {
+            updatesReady = undefined;
+            throw error;
+        });
+
+        return updatesReady;
+    }
 
     let mediaRendererReady = false;
+    let latestMediaState: MediaState | undefined;
     const routes = {
         "app.reload": { schema: rpcSchemas["app.reload"], run: () => win.webContents.reload() },
         "media.update": {
             schema: rpcSchemas["media.update"],
             run: (input: RpcInput<"media.update">) => {
+                latestMediaState = input;
                 desktopMedia?.player.update(input);
                 void streamVolume?.setVolume(input.volume, input.playing, !mediaRendererReady);
                 mediaRendererReady = true;
             },
         },
-        "updates.get": { schema: rpcSchemas["updates.get"], run: () => updates.get() },
-        "updates.check": { schema: rpcSchemas["updates.check"], run: () => updates.check() },
-        "updates.download": { schema: rpcSchemas["updates.download"], run: () => updates.download() },
-        "updates.dismiss": { schema: rpcSchemas["updates.dismiss"], run: () => updates.dismiss() },
+        "updates.get": { schema: rpcSchemas["updates.get"], run: async () => (await loadUpdates()).get() },
+        "updates.check": { schema: rpcSchemas["updates.check"], run: async () => (await loadUpdates()).check() },
+        "updates.download": { schema: rpcSchemas["updates.download"], run: async () => (await loadUpdates()).download() },
+        "updates.dismiss": { schema: rpcSchemas["updates.dismiss"], run: async () => (await loadUpdates()).dismiss() },
         "updates.install": {
             schema: rpcSchemas["updates.install"],
             run: async () => {
                 installingUpdate = true;
                 try {
-                    await updates.install();
+                    await (await loadUpdates()).install();
                 }
                 catch (error) {
                     installingUpdate = false;
@@ -181,7 +214,7 @@ void app.whenReady().then(async () => {
                 }
             },
         },
-        ...downloadRoutes(downloads, downloadRepo, service, tools, artwork),
+        ...downloadRoutes(downloads, downloadRepo, service, tools, artwork, toolsReady),
         "devices.list": { schema: rpcSchemas["devices.list"], run: () => devices.transport.devices() },
         "devices.browse": {
             schema: rpcSchemas["devices.browse"],
@@ -205,13 +238,16 @@ void app.whenReady().then(async () => {
         },
         "tags.preview": {
             schema: rpcSchemas["tags.preview"],
-            run: async (input: RpcInput<"tags.preview">) => tags.preview(input.ids, input.patch, input.artworkId ? await artwork.get(input.artworkId) : undefined),
+            run: async (input: RpcInput<"tags.preview">) => {
+                await Promise.all([toolsReady, tagsReady]);
+                return tags.preview(input.ids, input.patch, input.artworkId ? await artwork.get(input.artworkId) : undefined);
+            },
         },
 
         "tags.save": {
             schema: rpcSchemas["tags.save"],
             run: async (input: RpcInput<"tags.save">) => {
-                return trackWrite(tags.save(input.token));
+                return trackWrite(Promise.all([toolsReady, tagsReady]).then(() => tags.save(input.token)));
             },
         },
 
@@ -313,19 +349,6 @@ void app.whenReady().then(async () => {
 
     notificationWindow = win;
 
-    const updatesEnabled = app.isPackaged && process.platform === "linux" && process.arch === "x64" && Boolean(process.env.APPIMAGE);
-    updates = new AppUpdateService({
-        adapter: updatesEnabled ? electronUpdater.autoUpdater : undefined,
-        version: app.isPackaged ? app.getVersion() : applicationVersion,
-        enabled: updatesEnabled,
-        changed: () => notify("updates"),
-        stateFile: join(app.getPath("userData"), "app-updates.json"),
-        beforeInstall: async () => {
-            await Promise.allSettled(pendingWrites);
-            await closeBackgroundServices();
-        },
-    });
-
     app.on("second-instance", () => {
         if (win.isDestroyed()) return;
         if (win.isMinimized()) win.restore();
@@ -341,12 +364,6 @@ void app.whenReady().then(async () => {
             if (!win.isDestroyed()) win.webContents.send("media-command", { action: "stream-volume", volume, native });
         });
         streamVolume.start();
-        desktopMedia = await startMediaPlayer((command) => {
-            if (!win.isDestroyed()) win.webContents.send("media-command", command);
-        }).catch((error: unknown) => {
-            console.error("Desktop media controls unavailable:", error);
-            return undefined;
-        });
     }
 
     win.on("closed", () => {
@@ -410,9 +427,6 @@ void app.whenReady().then(async () => {
         return new Response("Not found", { status: 404 });
     });
 
-    await service.startWatching();
-    void service.reconcile().catch(console.error);
-
     if (process.env.ELECTRON_RENDERER_URL) {
         try {
             await win.loadURL(process.env.ELECTRON_RENDERER_URL);
@@ -426,7 +440,35 @@ void app.whenReady().then(async () => {
         await win.loadFile(join(__dirname, "../renderer/index.html"));
     }
 
-    updates.start();
+    if (!quitting && !win.isDestroyed()) {
+        if (process.platform === "linux") {
+            void startMediaPlayer((command) => {
+                if (!win.isDestroyed()) win.webContents.send("media-command", command);
+            }).then((media) => {
+                if (quitting || win.isDestroyed()) {
+                    media.close();
+                    return;
+                }
+
+                desktopMedia = media;
+                if (latestMediaState) media.player.update(latestMediaState);
+            }).catch((error: unknown) => {
+                console.error("Desktop media controls unavailable:", error);
+            });
+        }
+
+        void service.startWatching()
+            .catch(console.error)
+            .then(() => {
+                if (!quitting) void service.reconcile().catch(console.error);
+            });
+
+        void loadUpdates()
+            .then((updater) => {
+                if (!quitting) updater.start();
+            })
+            .catch((error: unknown) => console.error("App updates unavailable:", error));
+    }
 }).catch((error: unknown) => {
     console.error("BTunes startup failed:", error);
     dialog.showErrorBox("BTunes could not start", error instanceof Error ? error.message : String(error));

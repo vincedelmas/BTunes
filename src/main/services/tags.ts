@@ -2,19 +2,18 @@ import {promisify} from "node:util";
 import {randomUUID} from "node:crypto";
 import {fileHash} from "./file-hash.ts";
 import type {BigIntStats} from "node:fs";
-import {parseFile} from "music-metadata";
 import {imageExtension} from "./covers.ts";
 import {execFile} from "node:child_process";
 import type {LibraryService} from "./library";
 import {tagFields} from "../../shared/tags.ts";
 import {tagArguments} from "./tag-arguments.ts";
-import {pictureHashes, readTags} from "./metadata.ts";
 import type {EmbeddedArtwork} from "../types/artwork.ts";
 import type {PlannedFile, SavePlan} from "../types/tags";
 import {basename, dirname, extname, join} from "node:path";
 import type {IAudioMetadata, IPicture} from "music-metadata";
 import {genreChoices, resolveGenre} from "../../shared/genres.ts";
 import {tagPatchFieldsSchema} from "../../shared/schemas/tags.ts";
+import {parseAudioFile, pictureHashes, readTags} from "./metadata.ts";
 import type {TagPatch, TagPreview, TagSaveResult} from "../../shared/types/tags.ts";
 import {chmod, copyFile, lstat, mkdir, readdir, rename, rm, writeFile} from "node:fs/promises";
 
@@ -162,7 +161,7 @@ export class TagService {
             }
 
             const source = await sourceInfo(track.path);
-            const currentValues = readTags(await parseFile(track.path));
+            const currentValues = readTags(await parseAudioFile(track.path));
 
             const changes = tagFields
                 .filter((field) => patch[field] !== undefined && patch[field] !== currentValues[field])
@@ -251,7 +250,7 @@ export class TagService {
                     throw new Error("A file changed since the preview. Preview your changes again.");
                 }
 
-                const original = await parseFile(backup);
+                const original = await parseAudioFile(backup);
                 const format = formats[extname(track.path).toLowerCase()];
                 const expectedPictures = file.artwork ? [file.artwork.hash] : pictureHashes(original.common.picture);
                 const written = await this.writeTaggedFile({
@@ -346,7 +345,7 @@ export class TagService {
                 "-f", options.format, options.temporary,
             ], { timeout: 120000, maxBuffer: 1024 * 1024 });
 
-            return parseFile(options.temporary);
+            return parseAudioFile(options.temporary);
         };
 
         const defaultImageArguments = options.replacementArtworkPath

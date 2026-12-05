@@ -105,8 +105,11 @@ async function main() {
         mediaBus = dbus.sessionBus();
         mediaBus.on("error", appendLog);
         const desktop = await mediaBus.getProxyObject("org.freedesktop.DBus", "/org/freedesktop/DBus");
-        const names = await desktop.getInterface("org.freedesktop.DBus").ListNames();
-        const mediaName = names.find((name) => name.startsWith("org.mpris.MediaPlayer2.btunes.instance"));
+        const busInterface = desktop.getInterface("org.freedesktop.DBus");
+        const mediaName = await waitFor(async () => {
+            const names = await busInterface.ListNames();
+            return names.find((name) => name.startsWith("org.mpris.MediaPlayer2.btunes.instance"));
+        });
         assert.ok(mediaName, "Packaged application must register desktop media controls");
         const media = await mediaBus.getProxyObject(mediaName, "/org/mpris/MediaPlayer2");
         const properties = media.getInterface("org.freedesktop.DBus.Properties");

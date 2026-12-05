@@ -1,9 +1,8 @@
 import {watch} from "chokidar";
 import type {Stats} from "node:fs";
-import {readTags} from "./metadata.ts";
 import type {FSWatcher} from "chokidar";
-import {parseFile} from "music-metadata";
 import {createHash, randomUUID} from "node:crypto";
+import {parseAudioFile, readTags} from "./metadata.ts";
 import {isAudioFile} from "../../shared/audio-files.ts";
 import {basename, extname, join, resolve, sep} from "node:path";
 import type {LibraryRepository} from "../repositories/library.ts";
@@ -25,12 +24,12 @@ export class LibraryService {
     private watching = Promise.resolve();
     private coverSweep = Promise.resolve();
     private coverWrites = new Map<string, Promise<void>>();
-    private readonly readMetadata: typeof parseFile;
+    private readonly readMetadata: typeof parseAudioFile;
     readonly repo: LibraryRepository;
     private operations = new Set<Promise<unknown>>();
     private jobs = new Map<string, Promise<unknown>>();
 
-    constructor(repo: LibraryRepository, covers: string, readMetadata: typeof parseFile = parseFile) {
+    constructor(repo: LibraryRepository, covers: string, readMetadata: typeof parseAudioFile = parseAudioFile) {
         this.repo = repo;
         this.covers = covers;
         this.readMetadata = readMetadata;
