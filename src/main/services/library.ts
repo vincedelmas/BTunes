@@ -1,7 +1,9 @@
 import {watch} from "chokidar";
 import type {Stats} from "node:fs";
 import type {FSWatcher} from "chokidar";
+import type {IAudioMetadata} from "music-metadata";
 import {createHash, randomUUID} from "node:crypto";
+import {runWithConcurrency} from "./concurrency.ts";
 import {parseAudioFile, readTags} from "./metadata.ts";
 import {isAudioFile} from "../../shared/audio-files.ts";
 import {basename, extname, join, resolve, sep} from "node:path";
@@ -11,17 +13,27 @@ import {access, link, mkdir, readdir, rm, stat, writeFile} from "node:fs/promise
 
 const scanWorkers = 4;
 const scanBatchSize = 64;
+const scanNotifyIntervalMs = 1500;
 const folderIdentity = (info: Stats) => info.dev + ":" + info.ino;
 
 type ParsedTrack = { file: Stats; track: Required<IndexedTrack> };
 
+export interface PreparsedTrack {
+    path: string;
+    metadata: IAudioMetadata;
+    coverHash?: string | null;
+}
+
 export class LibraryService {
     private closing = false;
     private closed?: Promise<void>;
+    private coversDirty = false;
+    private coversDirReady = false;
     private reconciliation?: Promise<{ errors: string[] }>;
     readonly covers: string;
     private watcher?: FSWatcher;
     private watched = new Set<string>();
+    private knownCovers = new Set<string>();
     private watching = Promise.resolve();
     private coverSweep = Promise.resolve();
     private coverWrites = new Map<string, Promise<void>>();
@@ -74,16 +86,39 @@ export class LibraryService {
 
             await this.verifyTrack(path, indexed.file);
             this.repo.upsert(indexed.track);
+            if (options?.force || previous) this.coversDirty = true;
         });
     }
 
-    private async readTrack(path: string, previous?: IndexedFile): Promise<ParsedTrack | undefined> {
-        const file = await stat(path);
-        if (previous?.albumArtist && previous.duration > 0 && previous.modifiedAt === file.mtimeMs && previous.size === file.size) {
-            return;
-        }
+    async indexParsed(entries: readonly PreparsedTrack[]) {
+        const audioEntries = entries.filter((entry) => isAudioFile(entry.path));
+        if (!audioEntries.length) return;
 
-        let metadata = await this.readMetadata(path);
+        await this.enqueue(audioEntries.map((entry) => entry.path), async () => {
+            const prepared: ParsedTrack[] = Array.from({ length: audioEntries.length });
+
+            await runWithConcurrency(audioEntries, scanWorkers, async (entry, index) => {
+                const file = await stat(entry.path);
+                const track = await this.buildTrack(entry.path, file, entry.metadata, entry.coverHash ?? undefined);
+                prepared[index] = { file, track };
+            });
+
+            await runWithConcurrency(prepared, scanWorkers, async ({ file, track }) => {
+                await this.verifyTrack(track.path, file);
+            });
+
+            this.repo.upsertScan(prepared.map(({ track }) => track));
+            this.coversDirty = true;
+        });
+    }
+
+    private async buildTrack(
+        path: string,
+        file: Stats,
+        initialMetadata: IAudioMetadata,
+        knownCoverHash?: string,
+    ): Promise<Required<IndexedTrack>> {
+        let metadata = initialMetadata;
         if (!Number.isFinite(metadata.format.duration) || !metadata.format.duration || metadata.format.duration < 0) {
             // Some MP3 headers report zero; scan audio frames only when the quick read has no usable duration.
             metadata = await this.readMetadata(path, { duration: true });
@@ -94,12 +129,16 @@ export class LibraryService {
 
         if (metadata.common.picture?.[0]) {
             const picture = metadata.common.picture[0];
-            cover = createHash("sha256").update(picture.data).digest("hex");
+            cover = knownCoverHash ?? createHash("sha256").update(picture.data).digest("hex");
             await this.storeCover(cover, picture.data);
         }
 
-        const track: Required<IndexedTrack> = {
-            path, cover, size: file.size, modifiedAt: file.mtimeMs,
+        return {
+            path,
+            cover,
+            durationChecked: 1,
+            size: file.size,
+            modifiedAt: file.mtimeMs,
             year: tags.year || 0,
             genre: tags.genre || "Uncategorized",
             album: tags.album || "Unknown album",
@@ -108,6 +147,17 @@ export class LibraryService {
             title: tags.title || basename(path, extname(path)),
             albumArtist: tags.albumArtist || tags.artist || "Unknown artist",
         };
+    }
+
+    private async readTrack(path: string, previous?: IndexedFile): Promise<ParsedTrack | undefined> {
+        const file = await stat(path);
+        const hasCheckedDuration = previous ? (previous.duration > 0 || previous.durationChecked > 0) : false;
+        if (previous?.albumArtist && hasCheckedDuration && previous.modifiedAt === file.mtimeMs && previous.size === file.size) {
+            return;
+        }
+
+        const metadata = await this.readMetadata(path);
+        const track = await this.buildTrack(path, file, metadata);
 
         return { file, track };
     }
@@ -127,55 +177,102 @@ export class LibraryService {
     ) {
         return this.enqueue(paths, async () => {
             const prepared: ParsedTrack[] = [];
-            const pending = paths.values();
 
-            const worker = async () => {
-                for (const path of pending) {
-                    if (this.closing) break;
+            await runWithConcurrency(paths, scanWorkers, async (path) => {
+                if (this.closing) return;
 
-                    try {
-                        const indexed = await this.readTrack(path, known.get(path));
-                        if (indexed) prepared.push(indexed);
-                    }
-                    catch (error) {
-                        recordError(path, error);
-                    }
+                try {
+                    const indexed = await this.readTrack(path, known.get(path));
+                    if (indexed) prepared.push(indexed);
                 }
-            };
+                catch (error) {
+                    recordError(path, error);
+                }
+            });
 
-            await Promise.all(Array.from({ length: scanWorkers }, worker));
-            const verified = await Promise.all(prepared.map(async ({ file, track }) => {
+            const verified: Required<IndexedTrack>[] = [];
+            await runWithConcurrency(prepared, scanWorkers, async ({ file, track }) => {
                 try {
                     await this.verifyTrack(track.path, file);
-                    return track;
+                    verified.push(track);
                 }
                 catch (error) {
                     recordError(track.path, error);
-                    return undefined;
                 }
-            }));
+            });
 
-            const batch = verified.filter((track) => track !== undefined);
-            this.repo.upsertScan(batch);
-            return batch.length;
+            this.repo.upsertScan(verified, { notify: false });
+            if (verified.some((track) => known.has(track.path))) {
+                this.coversDirty = true;
+            }
+            return verified.length;
         });
     }
 
+    private async removeMissingBatch(
+        folder: string,
+        expectedIdentity: string,
+        paths: string[],
+        recordError: (path: string, error: unknown) => void,
+    ) {
+        return this.enqueue(paths, async () => {
+            const root = await stat(folder).catch(() => undefined);
+            if (!root || folderIdentity(root) !== expectedIdentity) return 0;
+
+            const confirmed: string[] = [];
+            await runWithConcurrency(paths, scanWorkers, async (path) => {
+                if (this.closing) return;
+
+                try {
+                    await stat(path);
+                }
+                catch (error) {
+                    if ((error as NodeJS.ErrnoException).code === "ENOENT") confirmed.push(path);
+                    else recordError(path, error);
+                }
+            });
+
+            const removed = this.repo.removeMany(confirmed, { notify: false });
+            if (removed > 0) this.coversDirty = true;
+            return removed;
+        });
+    }
+
+    private async ensureCoversDirectory() {
+        if (this.coversDirReady) return;
+        await mkdir(this.covers, { recursive: true });
+        this.coversDirReady = true;
+    }
+
     private storeCover(hash: string, data: Uint8Array) {
+        if (this.knownCovers.has(hash)) return Promise.resolve();
+
         const pending = this.coverWrites.get(hash);
         if (pending) return pending;
 
         const write = (async () => {
             const target = join(this.covers, hash);
-            if (await access(target).then(() => true, () => false)) return;
+            if (await access(target).then(() => true, () => false)) {
+                this.knownCovers.add(hash);
+                return;
+            }
 
-            await mkdir(this.covers, { recursive: true });
+            await this.ensureCoversDirectory();
             const temporary = join(this.covers, ".cover-" + randomUUID() + ".tmp");
             try {
-                await writeFile(temporary, data, { flag: "wx" });
+                try {
+                    await writeFile(temporary, data, { flag: "wx" });
+                }
+                catch (error) {
+                    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+                    this.coversDirReady = false;
+                    await this.ensureCoversDirectory();
+                    await writeFile(temporary, data, { flag: "wx" });
+                }
                 await link(temporary, target).catch((error: NodeJS.ErrnoException) => {
                     if (error.code !== "EEXIST") throw error;
                 });
+                this.knownCovers.add(hash);
             }
             finally {
                 await rm(temporary, { force: true });
@@ -190,13 +287,20 @@ export class LibraryService {
         // Finish queued writes before reading references. New jobs wait for this sweep.
         this.coverSweep = Promise.allSettled([this.coverSweep, ...new Set(this.jobs.values())]).then(async () => {
             const entries = await readdir(this.covers, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
-                if (error.code === "ENOENT") return [];
+                if (error.code === "ENOENT") {
+                    this.knownCovers.clear();
+                    this.coversDirReady = false;
+                    return [];
+                }
                 throw error;
             });
             if (!entries.length) return;
 
             const referenced = new Set(this.repo.coverHashes());
-            if (!this.repo.checkpoint()) return;
+            if (!this.repo.checkpoint()) {
+                this.coversDirty = true;
+                return;
+            }
             const staleThumbBefore = Date.now() - 60_000;
             for (const entry of entries) {
                 if (!entry.isFile()) continue;
@@ -205,6 +309,7 @@ export class LibraryService {
                 if (coverMatch) {
                     if (!referenced.has(coverMatch[1])) {
                         await rm(join(this.covers, entry.name), { force: true });
+                        this.knownCovers.delete(coverMatch[1]);
                     }
                     continue;
                 }
@@ -240,15 +345,19 @@ export class LibraryService {
                 await stat(path);
             }
             catch (error) {
-                if ((error as NodeJS.ErrnoException).code === "ENOENT") this.repo.remove(path);
-                else throw error;
+                if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+                    if (this.repo.remove(path) > 0) this.coversDirty = true;
+                }
+                else {
+                    throw error;
+                }
             }
         });
     }
 
     scan(folder: string) {
         if (this.closing) return Promise.reject(new Error("The library is shutting down."));
-        return this.track(this.scanFolder(resolve(folder), true));
+        return this.track(this.scanFolder(resolve(folder), true).then(({ imported, errors }) => ({ imported, errors })));
     }
 
     reconcile() {
@@ -261,10 +370,13 @@ export class LibraryService {
 
     private async reconcileFolders() {
         const errors: string[] = [];
+        let changed = 0;
+
         for (const folder of this.repo.watchedFolders()) {
             if (this.closing) break;
             try {
                 const result = await this.scanFolder(folder.path, false, folder.identity);
+                changed += result.imported + result.removed;
                 errors.push(...result.errors);
             }
             catch (error) {
@@ -272,7 +384,12 @@ export class LibraryService {
                 errors.push(folder.path);
             }
         }
-        if (!this.closing) await this.pruneCovers();
+
+        if (!this.closing && (changed > 0 || this.coversDirty)) {
+            this.coversDirty = false;
+            await this.pruneCovers();
+        }
+
         return { errors };
     }
 
@@ -282,16 +399,25 @@ export class LibraryService {
         const identity = folderIdentity(root);
         if (!importing && expectedIdentity && identity !== expectedIdentity) {
             console.warn("Music folder has a different filesystem identity:", folder);
-            return { imported: 0, errors: [folder] };
+            return { imported: 0, removed: 0, errors: [folder] };
         }
 
         let imported = 0;
+        let removed = 0;
         let found = 0;
+        let pendingNotify = false;
+        let lastNotified = Date.now();
         const seen = new Set<string>();
         const errors: string[] = [];
         const recordError = (path: string, error: unknown) => {
             console.warn("Could not index library path", path, error);
             errors.push(path);
+        };
+        const maybeNotify = () => {
+            if (!pendingNotify || Date.now() - lastNotified < scanNotifyIntervalMs) return;
+            pendingNotify = false;
+            lastNotified = Date.now();
+            this.repo.notifyChanged();
         };
         const prefix = folder.endsWith(sep) ? folder : folder + sep;
         const indexed = this.repo.indexedFiles().filter((track) => track.path.startsWith(prefix));
@@ -316,36 +442,57 @@ export class LibraryService {
             }
         };
 
-        let batch: string[] = [];
-        for await (const path of visit(folder)) {
-            if (this.closing) break;
-
-            batch.push(path);
-            if (batch.length < scanBatchSize) continue;
-
-            imported += await this.indexScanBatch(batch, known, recordError);
-            batch = [];
-        }
-        if (!this.closing && batch.length) imported += await this.indexScanBatch(batch, known, recordError);
-        if (this.closing) return { imported, errors };
-        if (folderIdentity(await stat(folder)) !== identity) {
-            recordError(folder, new Error("Music folder changed during the scan."));
-            return { imported, errors };
-        }
-
-        // An empty mount-point stub must never erase a previously indexed drive.
-        const canIdentify = importing || Boolean(expectedIdentity) || found > 0;
-        if (canIdentify && !errors.length && (importing || Boolean(expectedIdentity))) {
-            for (const track of indexed) {
+        try {
+            let batch: string[] = [];
+            for await (const path of visit(folder)) {
                 if (this.closing) break;
-                if (seen.has(track.path)) continue;
-                await this.remove(track.path).catch((error: unknown) => recordError(track.path, error));
-            }
-        }
 
-        if (!this.closing && canIdentify && expectedIdentity !== identity) this.repo.folder(folder, identity);
-        if (!this.closing && importing) await this.startWatching();
-        return { imported, errors };
+                batch.push(path);
+                if (batch.length < scanBatchSize) continue;
+
+                const added = await this.indexScanBatch(batch, known, recordError);
+                imported += added;
+                if (added > 0) {
+                    pendingNotify = true;
+                    maybeNotify();
+                }
+                batch = [];
+            }
+
+            if (!this.closing && batch.length) {
+                const added = await this.indexScanBatch(batch, known, recordError);
+                imported += added;
+                if (added > 0) pendingNotify = true;
+            }
+
+            if (this.closing) return { imported, removed, errors };
+            if (folderIdentity(await stat(folder)) !== identity) {
+                recordError(folder, new Error("Music folder changed during the scan."));
+                return { imported, removed, errors };
+            }
+
+            // An empty mount-point stub must never erase a previously indexed drive.
+            const canIdentify = importing || Boolean(expectedIdentity) || found > 0;
+            if (canIdentify && !errors.length && (importing || Boolean(expectedIdentity))) {
+                const missing = indexed.filter((track) => !seen.has(track.path)).map((track) => track.path);
+                if (missing.length) {
+                    const deleted = await this.removeMissingBatch(folder, identity, missing, recordError);
+                    removed += deleted;
+                    if (deleted > 0) pendingNotify = true;
+                }
+            }
+
+            if (!this.closing && canIdentify && expectedIdentity !== identity) {
+                this.repo.folder(folder, identity);
+                pendingNotify = false;
+            }
+
+            if (!this.closing && importing) await this.startWatching();
+            return { imported, removed, errors };
+        }
+        finally {
+            if (pendingNotify) this.repo.notifyChanged();
+        }
     }
 
     startWatching() {

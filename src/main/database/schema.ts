@@ -13,12 +13,13 @@ export const tracks = sqliteTable("tracks", {
     size: integer().notNull(),
     modifiedAt: real("modified_at").notNull().default(0),
     duration: real().notNull(),
+    durationChecked: integer("duration_checked").notNull().default(0),
     plays: integer().notNull().default(0),
     favorite: integer().notNull().default(0),
     lastPlayed: integer().notNull().default(0),
     cover: text(),
 }, (table) => [
-    index("track_album").on(table.album, table.artist),
+    index("track_library_order").on(table.artist, table.album, table.title),
 ]);
 
 
@@ -40,6 +41,7 @@ export const playlistTracks = sqliteTable("playlist_tracks", {
     playlistId: integer().notNull().references(() => playlists.id, { onDelete: "cascade" }),
 }, (table) => [
     primaryKey({ columns: [table.playlistId, table.trackId] }),
+    index("playlist_track_id").on(table.trackId),
 ]);
 
 export const appSettings = sqliteTable("app_settings", {

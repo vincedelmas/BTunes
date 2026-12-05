@@ -239,3 +239,86 @@ void test("index skips unchanged files and remove does not bump revision when ab
         await rm(root, { recursive: true, force: true });
     }
 });
+
+void test("checked zero-duration tracks are not rescanned and clean reconciles skip cover pruning", async () => {
+    const root = await mkdtemp(join(tmpdir(), "btunes-zero-duration-"));
+    const music = join(root, "music");
+    const covers = join(root, "covers");
+    await mkdir(music);
+    await mkdir(covers);
+    const dbPath = join(root, "library.sqlite");
+    const first = join(music, "zero.flac");
+    const second = join(music, "gone-1.flac");
+    const third = join(music, "gone-2.flac");
+    audio(first, "Zero");
+    await copyFile(first, second);
+    await copyFile(first, third);
+
+    let reads = 0;
+    const fakeZeroMetadata = async (path: string, options?: { duration?: boolean }) => {
+        reads++;
+        const metadata = await parseFile(path, options);
+        return path === first ? { ...metadata, format: { ...metadata.format, duration: 0 } } : metadata;
+    };
+
+    let library = new LibraryService(new LibraryRepository(dbPath), covers, fakeZeroMetadata);
+    try {
+        await library.scan(music);
+        assert.equal(reads, 4, "Zero-duration file should trigger one quick read plus one full duration scan");
+        await library.close();
+
+        const orphan = join(covers, "a".repeat(64));
+        await writeFile(orphan, "orphan");
+
+        let changes = 0;
+        const repo = new LibraryRepository(dbPath, undefined, () => {
+            changes++;
+        });
+        library = new LibraryService(repo, covers, fakeZeroMetadata);
+        await library.reconcile();
+        assert.equal(reads, 4, "Previously checked zero-duration tracks should not be rescanned across restarts");
+        assert.ok(await stat(orphan), "Clean reconcile with zero changes should skip pruning covers");
+
+        await rm(second);
+        await rm(third);
+        const revisionBeforeDelete = repo.revision;
+        changes = 0;
+        await library.reconcile();
+        assert.equal(repo.snapshot().tracks.length, 1);
+        assert.equal(repo.revision, revisionBeforeDelete + 1, "Missing files should be deleted in a single batched transaction");
+        assert.equal(changes, 1, "Batched missing-file deletes should emit one library change notification");
+        await assert.rejects(stat(orphan), { code: "ENOENT" });
+    }
+    finally {
+        await library.close();
+        await rm(root, { recursive: true, force: true });
+    }
+});
+
+void test("multi-batch folder scans throttle library change notifications until completion", async () => {
+    const root = await mkdtemp(join(tmpdir(), "btunes-scan-notify-"));
+    const music = join(root, "music");
+    await mkdir(music);
+    const seed = join(music, "track-000.flac");
+    audio(seed, "Seed");
+    for (let index = 1; index < 130; index++) {
+        await copyFile(seed, join(music, `track-${String(index).padStart(3, "0")}.flac`));
+    }
+
+    let changes = 0;
+    const repo = new LibraryRepository(":memory:", undefined, () => {
+        changes++;
+    });
+    const library = new LibraryService(repo, join(root, "covers"));
+
+    try {
+        const result = await library.scan(music);
+        assert.equal(result.imported, 130);
+        assert.equal(repo.snapshot().tracks.length, 130);
+        assert.equal(changes, 1, "Fast multi-batch scan should emit one notification on completion instead of one per 64-file batch");
+    }
+    finally {
+        await library.close();
+        await rm(root, { recursive: true, force: true });
+    }
+});

@@ -24,3 +24,29 @@ void test("library data and playlists survive reopening the database", () => {
         rmSync(root, { recursive: true, force: true });
     }
 });
+
+void test("database configures in-memory temp store and library/playlist indexes", () => {
+    const repo = new LibraryRepository(":memory:");
+
+    try {
+        const tempStore = repo.db.prepare("PRAGMA temp_store;").get() as { temp_store: number };
+        assert.equal(tempStore.temp_store, 2);
+
+        const indexes = (repo.db.prepare("SELECT name FROM sqlite_master WHERE type = 'index'").all() as { name: string }[])
+            .map((row) => row.name);
+        assert.ok(indexes.includes("track_library_order"));
+        assert.ok(indexes.includes("playlist_track_id"));
+        assert.ok(!indexes.includes("track_album"));
+
+        const snapshotPlan = (repo.db
+            .prepare("EXPLAIN QUERY PLAN SELECT id, title FROM tracks ORDER BY artist, album, title")
+            .all() as { detail: string }[])
+            .map((row) => row.detail)
+            .join(" ");
+        assert.match(snapshotPlan, /track_library_order/);
+        assert.doesNotMatch(snapshotPlan, /TEMP B-TREE/);
+    }
+    finally {
+        repo.db.close();
+    }
+});

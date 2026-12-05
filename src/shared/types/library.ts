@@ -1,7 +1,12 @@
 export type Playlist = { id: number; name: string; rule: string | null };
-export type IndexedTrack = Omit<Track, "id" | "favorite" | "plays" | "lastPlayed" | "albumArtist"> & { albumArtist?: string };
+export type IndexedTrack = Omit<Track, "id" | "favorite" | "plays" | "lastPlayed" | "albumArtist"> & {
+    albumArtist?: string;
+    durationChecked?: number;
+};
 
-export type IndexedFile = Pick<Required<IndexedTrack>, "path" | "size" | "duration" | "modifiedAt" | "albumArtist">;
+export type ScanTrack = Required<Omit<IndexedTrack, "durationChecked">> & { durationChecked?: number };
+
+export type IndexedFile = Pick<Required<IndexedTrack>, "path" | "size" | "duration" | "modifiedAt" | "albumArtist" | "durationChecked">;
 
 
 export type Track = {
