@@ -11,6 +11,7 @@ import {pictureHashes, readTags} from "./metadata.ts";
 import type {EmbeddedArtwork} from "../types/artwork.ts";
 import type {PlannedFile, SavePlan} from "../types/tags";
 import {basename, dirname, extname, join} from "node:path";
+import type {IAudioMetadata, IPicture} from "music-metadata";
 import {genreChoices, resolveGenre} from "../../shared/genres.ts";
 import {tagPatchFieldsSchema} from "../../shared/schemas/tags.ts";
 import type {TagPatch, TagPreview, TagSaveResult} from "../../shared/types/tags.ts";
@@ -27,6 +28,98 @@ const formats: Record<string, string> = {
     ".flac": "flac",
     ".m4a": "ipod",
 };
+
+const pictureExtensions: Record<string, ReadonlySet<string>> = {
+    mp3: new Set(["jpg", "png", "gif", "bmp", "tif"]),
+    flac: new Set(["jpg", "png", "bmp", "tif"]),
+    ipod: new Set(["jpg", "png"]),
+};
+
+const pictureTypeAliases: Record<string, string> = {
+    "32x32 pixels 'file icon' (PNG only)": "32x32 pixels 'file icon'",
+};
+
+
+function imageExtension(data: Uint8Array): string | undefined {
+    if (data.length >= 3 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) {
+        return "jpg";
+    }
+
+    if (
+        data.length >= 8
+        && data[0] === 0x89 && data[1] === 0x50 && data[2] === 0x4e && data[3] === 0x47
+        && data[4] === 0x0d && data[5] === 0x0a && data[6] === 0x1a && data[7] === 0x0a
+    ) {
+        return "png";
+    }
+
+    if (
+        data.length >= 6
+        && data[0] === 0x47 && data[1] === 0x49 && data[2] === 0x46 && data[3] === 0x38
+        && (data[4] === 0x37 || data[4] === 0x39) && data[5] === 0x61
+    ) {
+        return "gif";
+    }
+
+    if (data.length >= 2 && data[0] === 0x42 && data[1] === 0x4d) {
+        return "bmp";
+    }
+
+    if (
+        data.length >= 4
+        && (
+            (data[0] === 0x49 && data[1] === 0x49 && data[2] === 0x2a && data[3] === 0x00)
+            || (data[0] === 0x4d && data[1] === 0x4d && data[2] === 0x00 && data[3] === 0x2a)
+        )
+    ) {
+        return "tif";
+    }
+
+    return undefined;
+}
+
+
+function isKilledProcessError(error: unknown) {
+    return typeof error === "object" && error !== null && "killed" in error && error.killed === true;
+}
+
+
+async function extractPictures(pictures: IPicture[], format: string, backupDirectory: string, trackId: number) {
+    const supported = pictureExtensions[format];
+    const extensions = pictures.map((picture) => imageExtension(picture.data));
+
+    if (!supported || extensions.some((extension) => !extension || !supported.has(extension))) {
+        return undefined;
+    }
+
+    const files: string[] = [];
+    const inputs: string[] = [];
+    const maps = ["-map", "0", "-map", "-0:v?"];
+    const streamMetadata: string[] = [];
+
+    for (const [index, picture] of pictures.entries()) {
+        const picturePath = join(backupDirectory, `${trackId}-picture-${index}.${extensions[index]}`);
+        await writeFile(picturePath, picture.data);
+
+        files.push(picturePath);
+        inputs.push("-i", picturePath);
+        maps.push("-map", `${index + 1}:v`);
+        streamMetadata.push(`-disposition:v:${index}`, "attached_pic");
+
+        if (format !== "ipod") {
+            if (picture.type) {
+                const comment = pictureTypeAliases[picture.type] ?? picture.type;
+                streamMetadata.push(`-metadata:s:v:${index}`, "comment=" + comment);
+            }
+
+            if (picture.description) {
+                streamMetadata.push(`-metadata:s:v:${index}`, "title=" + picture.description);
+            }
+        }
+    }
+
+    return { files, imageArguments: [...inputs, ...maps], streamMetadata };
+}
 
 
 async function sourceInfo(path: string) {
@@ -197,20 +290,19 @@ export class TagService {
                 }
 
                 const original = await parseFile(backup);
-
-                const imageArguments = file.artwork
-                    ? ["-i", imagePath, "-map", "0:a", "-map", "1:v", "-disposition:v:0", "attached_pic"]
-                    : ["-map", "0"];
-
-                const metadataArguments = tagArguments(patch);
-
-                await run(this.ffmpeg(), [
-                    "-nostdin", "-v", "error", "-n", "-i", backup, ...imageArguments,
-                    "-map_metadata", "0", "-c", "copy", ...metadataArguments, "-f",
-                    formats[extname(track.path).toLowerCase()], temporary,
-                ], { timeout: 120000, maxBuffer: 1024 * 1024 });
-
-                const written = await parseFile(temporary);
+                const format = formats[extname(track.path).toLowerCase()];
+                const expectedPictures = file.artwork ? [file.artwork.hash] : pictureHashes(original.common.picture);
+                const written = await this.writeTaggedFile({
+                    backup,
+                    format,
+                    original,
+                    temporary,
+                    backupDirectory,
+                    expectedPictures,
+                    trackId: track.id,
+                    metadataArguments: tagArguments(patch),
+                    replacementArtworkPath: file.artwork ? imagePath : undefined,
+                });
                 const writtenValues = readTags(written);
 
                 for (const field of tagFields) {
@@ -219,7 +311,6 @@ export class TagService {
                     }
                 }
 
-                const expectedPictures = file.artwork ? [file.artwork.hash] : pictureHashes(original.common.picture);
                 if (JSON.stringify(expectedPictures) !== JSON.stringify(pictureHashes(written.common.picture))) {
                     throw new Error("Artwork verification failed. Original file not replaced.");
                 }
@@ -272,6 +363,80 @@ export class TagService {
                 await rm(backupDirectory, { recursive: true, force: true }).catch(console.warn);
             }
             this.saving = false;
+        }
+    }
+
+    private async writeTaggedFile(options: {
+        backup: string;
+        format: string;
+        trackId: number;
+        temporary: string;
+        backupDirectory: string;
+        original: IAudioMetadata;
+        expectedPictures: string[];
+        metadataArguments: string[];
+        replacementArtworkPath?: string;
+    }) {
+        const remux = async (imageArguments: string[], streamMetadata: string[] = []) => {
+            await run(this.ffmpeg(), [
+                "-nostdin", "-v", "error", "-n", "-i", options.backup, ...imageArguments,
+                "-map_metadata", "0", "-c", "copy", ...streamMetadata, ...options.metadataArguments,
+                "-f", options.format, options.temporary,
+            ], { timeout: 120000, maxBuffer: 1024 * 1024 });
+
+            return parseFile(options.temporary);
+        };
+
+        const defaultImageArguments = options.replacementArtworkPath
+            ? ["-i", options.replacementArtworkPath, "-map", "0:a", "-map", "1:v", "-disposition:v:0", "attached_pic"]
+            : ["-map", "0"];
+
+        let written: IAudioMetadata | undefined;
+        let firstError: unknown;
+
+        try {
+            written = await remux(defaultImageArguments);
+        }
+        catch (error) {
+            firstError = error;
+        }
+
+        const pictures = options.original.common.picture;
+        const expectedJson = JSON.stringify(options.expectedPictures);
+        const droppedPicture = written !== undefined
+            && expectedJson !== JSON.stringify(pictureHashes(written.common.picture));
+
+        const shouldRetry = (firstError !== undefined || droppedPicture)
+            && !options.replacementArtworkPath
+            && !options.original.format.hasVideo
+            && Boolean(pictures?.length)
+            && !isKilledProcessError(firstError);
+
+        if (!shouldRetry) {
+            if (firstError !== undefined || !written) {
+                throw firstError;
+            }
+
+            return written;
+        }
+
+        // Re-attach existing artwork with its detected format when mislabeled or unmapped MIME types break stream copy.
+        const extracted = await extractPictures(pictures!, options.format, options.backupDirectory, options.trackId);
+
+        if (!extracted) {
+            if (firstError !== undefined || !written) {
+                throw firstError;
+            }
+
+            return written;
+        }
+
+        try {
+            await rm(options.temporary, { force: true });
+            return await remux(extracted.imageArguments, extracted.streamMetadata);
+        }
+        finally {
+            await Promise.allSettled(extracted.files.map((path) => rm(path, { force: true })));
         }
     }
 }

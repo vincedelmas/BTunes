@@ -14,6 +14,68 @@ import {appendFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile} from "node
 
 const run = promisify(execFile);
 
+function decodeSynchsafe(buffer: Buffer, offset: number) {
+    return (buffer[offset] << 21) | (buffer[offset + 1] << 14) | (buffer[offset + 2] << 7) | buffer[offset + 3];
+}
+
+function writeSynchsafe(buffer: Buffer, offset: number, value: number) {
+    buffer[offset] = (value >> 21) & 0x7f;
+    buffer[offset + 1] = (value >> 14) & 0x7f;
+    buffer[offset + 2] = (value >> 7) & 0x7f;
+    buffer[offset + 3] = value & 0x7f;
+}
+
+function patchId3v23ApicMime(file: Buffer, occurrence: number, fromMime: string, toMime: string) {
+    let searchFrom = 10;
+    let apic = -1;
+
+    for (let index = 0; index <= occurrence; index++) {
+        apic = file.indexOf("APIC", searchFrom);
+        assert.ok(apic >= 10, `Expected APIC frame #${occurrence}`);
+        searchFrom = apic + 4;
+    }
+
+    const mimeOffset = file.indexOf(fromMime, apic + 10);
+    assert.ok(mimeOffset > apic, `Expected MIME ${fromMime} inside APIC frame #${occurrence}`);
+
+    const replacement = Buffer.from(toMime);
+    const delta = replacement.length - fromMime.length;
+    const patched = Buffer.concat([
+        file.subarray(0, mimeOffset),
+        replacement,
+        file.subarray(mimeOffset + fromMime.length),
+    ]);
+
+    patched.writeUInt32BE(file.readUInt32BE(apic + 4) + delta, apic + 4);
+    writeSynchsafe(patched, 6, decodeSynchsafe(file, 6) + delta);
+    return patched;
+}
+
+function patchFlacPictureMime(file: Buffer, fromMime: string, toMime: string, zeroDimensions = false) {
+    const mimeOffset = file.indexOf(fromMime);
+    assert.ok(mimeOffset >= 12, `Expected FLAC picture MIME ${fromMime}`);
+
+    const descriptionLength = file.readUInt32BE(mimeOffset + fromMime.length);
+    const replacement = Buffer.from(toMime);
+    const delta = replacement.length - fromMime.length;
+    const patched = Buffer.concat([
+        file.subarray(0, mimeOffset),
+        replacement,
+        file.subarray(mimeOffset + fromMime.length),
+    ]);
+
+    patched.writeUInt32BE(replacement.length, mimeOffset - 4);
+    patched.writeUInt32BE(file.readUInt32BE(mimeOffset - 12) + delta, mimeOffset - 12);
+
+    if (zeroDimensions) {
+        const dimensionsOffset = mimeOffset + replacement.length + 4 + descriptionLength;
+        patched.writeUInt32BE(0, dimensionsOffset);
+        patched.writeUInt32BE(0, dimensionsOffset + 4);
+    }
+
+    return patched;
+}
+
 async function fixture() {
     const root = await mkdtemp(join(tmpdir(), "btunes-tags-"));
     const wav = Buffer.alloc(44 + 16000);
@@ -382,5 +444,146 @@ void test("startup removes marked backups and preserves unmarked recovery backup
     finally {
         repo.db.close();
         await rm(root, { recursive: true, force: true });
+    }
+});
+
+void test("tag edits repair mislabeled MP3 and FLAC embedded artwork without changing audio or image bytes", async () => {
+    const f = await fixture();
+
+    try {
+        const coverJpg = join(f.root, "cover.jpg");
+        await run("ffmpeg", [
+            "-v", "error", "-f", "lavfi", "-i", "color=c=blue:s=32x32",
+            "-frames:v", "1", coverJpg,
+        ]);
+        const jpegBytes = await readFile(coverJpg);
+        const pngBytes = await readFile(join(f.root, "cover.png"));
+
+        const mp3Path = join(f.root, "mislabeled.mp3");
+        await run("ffmpeg", [
+            "-v", "error", "-i", join(f.root, "source.wav"), "-i", coverJpg,
+            "-map", "0:a", "-map", "1:v", "-c:a", "libmp3lame", "-c:v", "copy",
+            "-id3v2_version", "3",
+            "-disposition:v:0", "attached_pic",
+            "-metadata:s:v:0", "comment=Cover (front)",
+            "-metadata:s:v:0", "title=Cover",
+            "-metadata", "title=Life In The Fast Lane",
+            "-metadata", "artist=Eagles",
+            "-metadata", "album_artist=Eagles",
+            "-metadata", "album=Hotel California",
+            "-metadata", "comment=Keep this comment",
+            mp3Path,
+        ]);
+        await writeFile(mp3Path, patchId3v23ApicMime(await readFile(mp3Path), 0, "image/jpeg", "image/png"));
+        await f.index(mp3Path);
+
+        const flacPath = join(f.root, "mislabeled.flac");
+        await run("ffmpeg", [
+            "-v", "error", "-i", join(f.root, "source.wav"), "-i", coverJpg,
+            "-map", "0:a", "-map", "1:v", "-c:a", "flac", "-c:v", "copy",
+            "-disposition:v:0", "attached_pic",
+            "-metadata:s:v:0", "comment=Cover (back)",
+            "-metadata:s:v:0", "title=Back sleeve",
+            "-metadata", "title=Track",
+            "-metadata", "artist=Eagles",
+            flacPath,
+        ]);
+        await writeFile(flacPath, patchFlacPictureMime(await readFile(flacPath), "image/jpeg", "image/png", true));
+        await f.index(flacPath);
+
+        const multiPath = join(f.root, "multi-mime.mp3");
+        await run("ffmpeg", [
+            "-v", "error", "-i", join(f.root, "source.wav"), "-i", coverJpg, "-i", join(f.root, "cover.png"),
+            "-map", "0:a", "-map", "1:v", "-map", "2:v", "-c:a", "libmp3lame", "-c:v", "copy",
+            "-id3v2_version", "3",
+            "-disposition:v:0", "attached_pic",
+            "-metadata:s:v:0", "comment=Cover (front)",
+            "-metadata:s:v:0", "title=Front",
+            "-disposition:v:1", "attached_pic",
+            "-metadata:s:v:1", "comment=32x32 pixels 'file icon'",
+            "-metadata:s:v:1", "title=Icon",
+            "-metadata", "artist=Eagles",
+            multiPath,
+        ]);
+        let multiBuffer = await readFile(multiPath);
+        multiBuffer = patchId3v23ApicMime(multiBuffer, 0, "image/jpeg", "");
+        multiBuffer = patchId3v23ApicMime(multiBuffer, 1, "image/png", "image/x-png");
+        await writeFile(multiPath, multiBuffer);
+        await f.index(multiPath);
+
+        const tracks = [mp3Path, flacPath, multiPath].map((path) => f.repo.snapshot().tracks.find((track) => track.path === path)!);
+        const audioHashes = await Promise.all(tracks.map((track) => f.audioHash(track.path)));
+
+        const preview = await f.service.preview(
+            tracks.map((track) => track.id),
+            { artist: "The Eagles", albumArtist: "The Eagles" },
+        );
+        assert.equal((await f.service.save(preview.token)).updated, 3);
+
+        const mp3After = await parseFile(mp3Path);
+        assert.equal(mp3After.common.artist, "The Eagles");
+        assert.equal(mp3After.common.albumartist, "The Eagles");
+        assert.equal(mp3After.common.title, "Life In The Fast Lane");
+        assert.equal(mp3After.common.album, "Hotel California");
+        assert.equal(mp3After.common.comment?.[0]?.text, "Keep this comment");
+        assert.equal(mp3After.common.picture?.length, 1);
+        assert.equal(mp3After.common.picture?.[0].format, "image/jpeg");
+        assert.equal(mp3After.common.picture?.[0].type, "Cover (front)");
+        assert.equal(mp3After.common.picture?.[0].description, "Cover");
+        assert.deepEqual(Buffer.from(mp3After.common.picture![0].data), jpegBytes);
+
+        const flacAfter = await parseFile(flacPath);
+        assert.equal(flacAfter.common.artist, "The Eagles");
+        assert.equal(flacAfter.common.picture?.length, 1);
+        assert.equal(flacAfter.common.picture?.[0].format, "image/jpeg");
+        assert.equal(flacAfter.common.picture?.[0].type, "Cover (back)");
+        assert.equal(flacAfter.common.picture?.[0].description, "Back sleeve");
+        assert.deepEqual(Buffer.from(flacAfter.common.picture![0].data), jpegBytes);
+
+        const multiAfter = await parseFile(multiPath);
+        assert.equal(multiAfter.common.artist, "The Eagles");
+        assert.equal(multiAfter.common.picture?.length, 2);
+        assert.equal(multiAfter.common.picture?.[0].format, "image/jpeg");
+        assert.equal(multiAfter.common.picture?.[0].type, "Cover (front)");
+        assert.equal(multiAfter.common.picture?.[0].description, "Front");
+        assert.deepEqual(Buffer.from(multiAfter.common.picture![0].data), jpegBytes);
+        assert.equal(multiAfter.common.picture?.[1].format, "image/png");
+        assert.equal(multiAfter.common.picture?.[1].type, "32x32 pixels 'file icon' (PNG only)");
+        assert.equal(multiAfter.common.picture?.[1].description, "Icon");
+        assert.deepEqual(Buffer.from(multiAfter.common.picture![1].data), pngBytes);
+
+        for (const [index, track] of tracks.entries()) {
+            assert.equal(await f.audioHash(track.path), audioHashes[index]);
+        }
+
+        assert.deepEqual(await readdir(join(f.root, "backups")), []);
+    }
+    finally {
+        await f.close();
+    }
+});
+
+void test("unrecognized corrupt embedded artwork leaves the original file untouched", async () => {
+    const f = await fixture();
+
+    try {
+        const track = await f.create("mp3");
+        const pngBytes = await readFile(join(f.root, "cover.png"));
+        const raw = await readFile(track.path);
+        const offset = raw.indexOf(pngBytes);
+        assert.ok(offset > 0, "Expected embedded PNG payload");
+
+        const corrupted = Buffer.from(raw);
+        corrupted.fill(0x00, offset, offset + 16);
+        await writeFile(track.path, corrupted);
+        await f.index(track.path);
+
+        const preview = await f.service.preview([track.id], { artist: "Should fail" });
+        await assert.rejects(f.service.save(preview.token));
+        assert.deepEqual(await readFile(track.path), corrupted);
+        assert.deepEqual(await readdir(join(f.root, "backups")), []);
+    }
+    finally {
+        await f.close();
     }
 });
