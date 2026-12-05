@@ -8,7 +8,7 @@ import type {TrackSort} from "../../../shared/types/track-sorting";
 import {trackSortSchema} from "../../../shared/schemas/preferences";
 import {duplicateKey, getAlbumArtist, groupAlbums} from "@/lib/music";
 import {selectSmartMix, smartMixes} from "../../../shared/smart-mixes";
-import {useDeferredValue, useEffect, useEffectEvent, useMemo, useRef, useState} from "react";
+import {useDeferredValue, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState} from "react";
 
 
 const viewTitles: Record<string, string> = {
@@ -63,7 +63,8 @@ export function useCollection(data: Snapshot, onError: (error: unknown) => void)
     const [view, setView] = useState("tracks");
     const [search, updateSearch] = useState("");
     const deferredSearch = useDeferredValue(search);
-    const [artist, setArtist] = useState("");
+    const [artist, updateArtistState] = useState("");
+    const location = useRef<CollectionLocation>({ view, search, artist });
     const [savedSort, setSavedSort] = usePreference<TrackSort>("btunes.song-sort.v1", trackSortSchema, { field: "title", descending: false });
     const [mixSorts, setMixSorts] = useState<Record<string, TrackSort>>({});
     const smartMix = smartMixes.find((mix) => mix.id === view);
@@ -108,13 +109,28 @@ export function useCollection(data: Snapshot, onError: (error: unknown) => void)
     const albums = view === "albums" ? groupAlbums(tracks) : [];
     const title = smartMix?.name ?? viewTitles[view] ?? activePlaylist?.name ?? "Playlist";
 
+    useLayoutEffect(() => {
+        location.current = { view, search, artist };
+    }, [view, search, artist]);
+
+    function applyLocation(patch: Partial<CollectionLocation>) {
+        const next = { ...location.current, ...patch };
+        location.current = next;
+        if (patch.view !== undefined) setView(patch.view);
+        if (patch.search !== undefined) updateSearch(patch.search);
+        if (patch.artist !== undefined) updateArtistState(patch.artist);
+    }
+
+    function setArtist(next: string) {
+        applyLocation({ artist: next });
+    }
+
     function clearFilters() {
-        updateSearch("");
-        setArtist("");
+        applyLocation({ search: "", artist: "" });
     }
 
     function currentLocation(): CollectionLocation {
-        return { view, search, artist };
+        return { ...location.current };
     }
 
     function rememberView() {
@@ -123,14 +139,13 @@ export function useCollection(data: Snapshot, onError: (error: unknown) => void)
         future.current = [];
     }
 
-    function restore(location: CollectionLocation) {
-        const missingPlaylist = location.view.startsWith("playlist:") && !data.playlists.some((playlist) => "playlist:" + playlist.id === location.view);
-        const restoredView = missingPlaylist ? "tracks" : location.view;
-        setView(restoredView);
-        updateSearch(location.search);
-        setArtist(location.artist);
+    function restore(target: CollectionLocation) {
+        const currentView = location.current.view;
+        const missingPlaylist = target.view.startsWith("playlist:") && !data.playlists.some((playlist) => "playlist:" + playlist.id === target.view);
+        const restoredView = missingPlaylist ? "tracks" : target.view;
+        applyLocation({ view: restoredView, search: target.search, artist: target.artist });
         setSelected([]);
-        if (restoredView !== view) setPlaylistIds([]);
+        if (restoredView !== currentView) setPlaylistIds([]);
     }
 
     function takeDifferentLocation(stack: CollectionLocation[]) {
@@ -160,32 +175,31 @@ export function useCollection(data: Snapshot, onError: (error: unknown) => void)
 
     function setSearch(value: string) {
         // One history entry per search, rather than one per keystroke.
-        if (!search && value) rememberView();
+        if (!location.current.search && value) rememberView();
         else future.current = [];
-        updateSearch(value);
+        applyLocation({ search: value });
     }
 
     function clearSearch() {
-        if (!search) return;
+        if (!location.current.search) return;
 
         // Leaving a search via X keeps it ahead, ready for Mouse 5 to reopen.
         future.current.push(currentLocation());
-        updateSearch("");
+        applyLocation({ search: "" });
         setSelected([]);
     }
 
     function navigate(nextView: string) {
-        if (nextView === view) return;
+        if (nextView === location.current.view) return;
 
         rememberView();
-        setView(nextView);
+        applyLocation({ view: nextView, search: "", artist: "" });
         setSelected([]);
         setPlaylistIds([]);
-        clearFilters();
     }
 
     function showArtist(name: string) {
-        if (view === "tracks") rememberView();
+        if (location.current.view === "tracks") rememberView();
         navigate("tracks");
         clearFilters();
         setSelected([]);
@@ -193,7 +207,7 @@ export function useCollection(data: Snapshot, onError: (error: unknown) => void)
     }
 
     return {
-        view, search, artist, sort, selected, tracks, albums,
+        view, search, deferredSearch, artist, sort, selected, tracks, albums,
         genres, activePlaylist, title, smartMix, setSearch,
         setArtist, setSort, setSelected, navigate, goBack,
         goForward, clearSearch, showArtist, clearFilters,

@@ -52,7 +52,7 @@ export function App() {
     const { audio: audioRef, start, enqueue } = player;
     const { addToPlaylist, removeFromPlaylist, setError } = library;
     const {
-        view, search, artist, selected, tracks, genres, activePlaylist,
+        view, search, deferredSearch, artist, selected, tracks, genres, activePlaylist,
         setSearch, navigate, goBack, goForward, clearSearch, showArtist, clearFilters,
     } = collection;
 
@@ -202,8 +202,8 @@ export function App() {
                     <Suspense fallback={null}>
                         {view === "downloads" ? (
                             <DownloadsPage
-                                query={search}
                                 genres={genres}
+                                query={deferredSearch}
                                 visualizer={visualizer}
                                 onSaved={library.refresh}
                                 searchControl={searchControl}
@@ -211,10 +211,10 @@ export function App() {
                             />
                         ) : (
                             <DevicesPage
-                                query={search}
-                                playlists={library.data.playlists}
+                                query={deferredSearch}
                                 visualizer={visualizer}
                                 searchControl={searchControl}
+                                playlists={library.data.playlists}
                             />
                         )}
                     </Suspense>
