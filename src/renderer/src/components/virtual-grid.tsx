@@ -2,8 +2,11 @@ import type {ReactNode} from "react";
 import type {ItemReveal} from "@/types/reveal";
 import type {GridSelection} from "@/types/selection";
 import {useVirtualizer} from "@tanstack/react-virtual";
-import {useCallback, useEffect, useRef, useState} from "react";
 import {useMarqueeSelection} from "@/hooks/use-marquee-selection";
+import {useCallback, useEffect, useMemo, useRef, useState} from "react";
+
+
+const emptyKeys: string[] = [];
 
 
 interface VirtualGridProps<T> {
@@ -27,7 +30,15 @@ export function VirtualGrid<T>({ items, getKey, renderItem, minColumnWidth = 180
     const [width, setWidth] = useState(0);
     const columns = Math.min(maxColumns, Math.max(1, Math.floor(width / minColumnWidth)));
     const rowHeight = itemHeight ?? Math.ceil(width / columns + 104);
-    const marquee = useMarqueeSelection(container, items.map((item) => String(getKey(item))), { columns, rowHeight, width }, selection);
+    const hasSelection = Boolean(selection);
+    const itemKeys = useMemo(
+        () => (hasSelection ? items.map((item) => String(getKey(item))) : emptyKeys),
+        [hasSelection, items, getKey],
+    );
+    const geometry = useMemo(() => ({ width, columns, rowHeight }), [width, columns, rowHeight]);
+    const marquee = useMarqueeSelection(container, itemKeys, geometry, selection);
+    const getScrollElement = useCallback(() => container.current, []);
+    const estimateSize = useCallback(() => rowHeight, [rowHeight]);
     const rowKey = useCallback((index: number) => getKey(items[index * columns]), [items, columns, getKey]);
 
     useEffect(() => {
@@ -45,8 +56,8 @@ export function VirtualGrid<T>({ items, getKey, renderItem, minColumnWidth = 180
     // oxlint-disable-next-line react/incompatible-library
     const virtualizer = useVirtualizer({
         count: Math.ceil(items.length / columns),
-        getScrollElement: () => container.current,
-        estimateSize: () => rowHeight,
+        getScrollElement,
+        estimateSize,
         getItemKey: rowKey,
         overscan: 2,
     });
@@ -77,7 +88,7 @@ export function VirtualGrid<T>({ items, getKey, renderItem, minColumnWidth = 180
                 if (!selection || (ev.target as HTMLElement).closest("button,input")) return;
                 if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "a") {
                     ev.preventDefault();
-                    selection.onChange(items.map((item) => String(getKey(item))));
+                    selection.onChange(itemKeys);
                 }
                 if (ev.key === "Escape") selection.onChange([]);
             }}

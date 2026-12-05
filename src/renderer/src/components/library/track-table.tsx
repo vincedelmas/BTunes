@@ -12,11 +12,12 @@ import {usePreference} from "@/hooks/use-preference";
 import {useVirtualizer} from "@tanstack/react-virtual";
 import type {TrackActions} from "@/types/track-actions";
 import {useListSelection} from "@/hooks/use-list-selection";
+import {useTrackContextMenu} from "@/hooks/use-track-context-menu";
 import type {Playlist, Track} from "../../../../shared/types/library";
 import {itemOrderSchema} from "../../../../shared/schemas/preferences";
-import {TrackContextMenu} from "@/components/library/track-context-menu";
 import {SongColumnHeader} from "@/components/library/song-column-header";
 import {memo, useCallback, useEffect, useMemo, useRef, useState} from "react";
+import {SharedTrackContextMenu} from "@/components/library/track-context-menu";
 import {ColumnVisibilityMenu} from "@/components/library/column-visibility-menu";
 import type {ColumnSizingState, ColumnVisibilityState} from "@tanstack/react-table";
 import type {TrackSort, TrackSortField} from "../../../../shared/types/track-sorting";
@@ -25,6 +26,26 @@ import {songColumns as columns, songTableFeatures as features} from "@/lib/song-
 
 const sizingKey = "btunes.song-columns.v1";
 const visibilityKey = "btunes.song-column-visibility.v1";
+const defaultColumnOrder = columns.map((column) => column.id);
+
+function selectTableState<
+    TOrder,
+    TSizing,
+    TResizing,
+    TVisibility,
+>(state: {
+    columnOrder: TOrder;
+    columnSizing: TSizing;
+    columnResizing: TResizing;
+    columnVisibility: TVisibility;
+}) {
+    return {
+        columnOrder: state.columnOrder,
+        columnSizing: state.columnSizing,
+        columnResizing: state.columnResizing,
+        columnVisibility: state.columnVisibility,
+    };
+}
 
 function readColumnSizes(): ColumnSizingState {
     try {
@@ -73,20 +94,32 @@ export const TrackTable = memo(function TrackTable({ reveal, onRevealed, tracks,
     "use no memo"; // TanStack Virtual measurements and column resizing update through mutable library state.
 
     const container = useRef<HTMLDivElement>(null);
+    const contextMenu = useTrackContextMenu();
+    const trackIds = useMemo(() => tracks.map((track) => track.id), [tracks]);
     const selectedIds = useMemo(() => new Set(selected), [selected]);
-    const selectedTracks = useMemo(() => tracks.filter((track) => selectedIds.has(track.id)), [tracks, selectedIds]);
-    const selection = useListSelection(tracks.map((track) => track.id), selected, onSelect);
+    const selectedTracks = useMemo(() => (
+        selected.length ? tracks.filter((track) => selectedIds.has(track.id)) : []
+    ), [selected.length, tracks, selectedIds]);
+    const selection = useListSelection(trackIds, selected, onSelect);
     const getItemKey = useCallback((index: number) => tracks[index].id, [tracks]);
-    const [savedOrder, setOrder] = usePreference("btunes.song-column-order.v1", itemOrderSchema, columns.map((column) => column.id));
-    const order = useMemo(() => normalizeOrder(savedOrder, columns.map((column) => column.id)), [savedOrder]);
+    const getScrollElement = useCallback(() => container.current, []);
+    const [savedOrder, setOrder] = usePreference("btunes.song-column-order.v1", itemOrderSchema, defaultColumnOrder);
+    const order = useMemo(() => normalizeOrder(savedOrder, defaultColumnOrder), [savedOrder]);
     const reordering = useDragOrder(order, setOrder, "columns");
     const [initialSizing] = useState(readColumnSizes);
     const [initialVisibility] = useState(readColumnVisibility);
 
-    const table = useTable({
-        features, data: tracks, columns, columnResizeMode: "onEnd",
-        initialState: { columnSizing: initialSizing, columnVisibility: initialVisibility },
-    }, (state) => ({ columnSizing: state.columnSizing, columnResizing: state.columnResizing, columnVisibility: state.columnVisibility, columnOrder: state.columnOrder }));
+    const tableOptions = useMemo(() => ({
+        columns,
+        features,
+        data: tracks,
+        columnResizeMode: "onEnd" as const,
+        initialState: {
+            columnSizing: initialSizing,
+            columnVisibility: initialVisibility,
+        },
+    }), [tracks, initialSizing, initialVisibility]);
+    const table = useTable(tableOptions, selectTableState);
 
     useEffect(() => {
         try {
@@ -103,10 +136,11 @@ export const TrackTable = memo(function TrackTable({ reveal, onRevealed, tracks,
     }, [sort.field, sort.descending]);
 
     const rowHeight = table.getColumn("artwork")?.getIsVisible() ? 48 : 36;
+    const estimateSize = useCallback(() => rowHeight, [rowHeight]);
     const virtualizer = useVirtualizer({
         count: tracks.length,
-        getScrollElement: () => container.current,
-        estimateSize: () => rowHeight,
+        getScrollElement,
+        estimateSize,
         getItemKey,
         overscan: 8,
         scrollPaddingStart: 36,
@@ -122,6 +156,20 @@ export const TrackTable = memo(function TrackTable({ reveal, onRevealed, tracks,
     useEffect(() => table.setColumnOrder(order), [table, order]);
 
     const visibleColumns = table.getVisibleLeafColumns();
+    const columnVisibility = table.state.columnVisibility;
+    const visibilityColumns = useMemo(() => order.map((id) => {
+        const column = columns.find((item) => item.id === id)!;
+        return {
+            id: column.id,
+            label: column.header,
+            canHide: column.enableHiding !== false,
+            visible: columnVisibility[column.id] ?? true,
+        };
+    }), [order, columnVisibility]);
+    const handleColumnVisibility = useCallback(
+        (id: string, visible: boolean) => table.getColumn(id)?.toggleVisibility(visible),
+        [table],
+    );
 
     const revealIndex = reveal ? tracks.findIndex((track) => track.id === reveal.key) : -1;
 
@@ -210,7 +258,7 @@ export const TrackTable = memo(function TrackTable({ reveal, onRevealed, tracks,
                     if ((ev.target as HTMLElement).closest("button,input,[role=separator]")) return;
                     if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "a") {
                         ev.preventDefault();
-                        onSelect(tracks.map((track) => track.id));
+                        onSelect(trackIds);
                     }
                     if (ev.key === "Escape") onSelect([]);
                 }}
@@ -224,10 +272,8 @@ export const TrackTable = memo(function TrackTable({ reveal, onRevealed, tracks,
                     ))}
                 </colgroup>
                 <ColumnVisibilityMenu
-                    onChange={(id, visible) => table.getColumn(id)?.toggleVisibility(visible)}
-                    columns={table.getAllLeafColumns().map((column) => ({
-                        id: column.id, label: String(column.columnDef.header), visible: column.getIsVisible(), canHide: column.getCanHide(),
-                    }))}
+                    columns={visibilityColumns}
+                    onChange={handleColumnVisibility}
                 >
                     <TableHeader
                         tabIndex={0}
@@ -265,44 +311,41 @@ export const TrackTable = memo(function TrackTable({ reveal, onRevealed, tracks,
                     )}
                     {rows.map((row) => {
                         const track = tracks[row.index];
-                        const contextTracks = selectedIds.has(track.id) ? selectedTracks : [track];
+                        const isSelected = selectedIds.has(track.id);
 
                         return (
-                            <TrackContextMenu
+                            <TableRow
+                                tabIndex={0}
                                 key={track.id}
-                                actions={actions}
-                                playlists={playlists}
-                                tracks={contextTracks}
+                                data-track-id={track.id}
+                                aria-selected={isSelected}
+                                aria-rowindex={row.index + 2}
+                                style={{ height: rowHeight }}
+                                onClick={(ev) => {
+                                    if (!(ev.target as HTMLElement).closest("button")) selection.select(track.id, ev);
+                                }}
+                                onKeyDown={(ev) => {
+                                    if (ev.key === "Enter" && ev.target === ev.currentTarget) actions.onPlay(track);
+                                }}
+                                onDoubleClick={(ev) => {
+                                    if (!(ev.target as HTMLElement).closest("button,input")) actions.onPlay(track);
+                                }}
+                                onContextMenu={(ev) => {
+                                    selection.ensureSelected(track.id);
+                                    contextMenu.open(ev, isSelected ? selectedTracks : [track]);
+                                }}
+                                className={cn("group border-border/60 hover:bg-accent aria-selected:bg-selection aria-selected:shadow-[inset_3px_0_0_var(--primary)]", currentId === track.id && "is-current text-primary [&_.track-cell_strong]:text-primary [&_.track-row-play]:opacity-100")}
                             >
-                                <TableRow
-                                    tabIndex={0}
-                                    data-track-id={track.id}
-                                    aria-rowindex={row.index + 2}
-                                    style={{ height: rowHeight }}
-                                    aria-selected={selectedIds.has(track.id)}
-                                    onContextMenu={() => selection.ensureSelected(track.id)}
-                                    onClick={(ev) => {
-                                        if (!(ev.target as HTMLElement).closest("button")) selection.select(track.id, ev);
-                                    }}
-                                    onKeyDown={(ev) => {
-                                        if (ev.key === "Enter" && ev.target === ev.currentTarget) actions.onPlay(track);
-                                    }}
-                                    onDoubleClick={(ev) => {
-                                        if (!(ev.target as HTMLElement).closest("button,input")) actions.onPlay(track);
-                                    }}
-                                    className={cn("group border-border/60 hover:bg-accent aria-selected:bg-selection aria-selected:shadow-[inset_3px_0_0_var(--primary)]", currentId === track.id && "is-current text-primary [&_.track-cell_strong]:text-primary [&_.track-row-play]:opacity-100")}
-                                >
-                                    {visibleColumns.map((column) => (
-                                        <TableCell
-                                            key={column.id}
-                                            data-column={column.id}
-                                            className="min-w-0 truncate px-2 py-1 text-sm text-content tabular-nums"
-                                        >
-                                            {renderCell(track, column.id)}
-                                        </TableCell>
-                                    ))}
-                                </TableRow>
-                            </TrackContextMenu>
+                                {visibleColumns.map((column) => (
+                                    <TableCell
+                                        key={column.id}
+                                        data-column={column.id}
+                                        className="min-w-0 truncate px-2 py-1 text-sm text-content tabular-nums"
+                                    >
+                                        {renderCell(track, column.id)}
+                                    </TableCell>
+                                ))}
+                            </TableRow>
                         );
                     })}
                     {paddingBottom > 0 && (
@@ -319,6 +362,12 @@ export const TrackTable = memo(function TrackTable({ reveal, onRevealed, tracks,
                     )}
                 </TableBody>
             </Table>
+            <SharedTrackContextMenu
+                actions={actions}
+                playlists={playlists}
+                state={contextMenu.state}
+                onClose={contextMenu.close}
+            />
         </div>
     );
 });
