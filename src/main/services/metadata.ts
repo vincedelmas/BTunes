@@ -37,6 +37,14 @@ export function readTags(metadata: IAudioMetadata) {
     };
 }
 
+export function hashPictures(pictures: IAudioMetadata["common"]["picture"]) {
+    const raw = (pictures ?? []).map((picture) => createHash("sha256").update(picture.data).digest("hex"));
+    return {
+        primary: raw[0] ?? null,
+        sorted: [...raw].sort(),
+    };
+}
+
 export function pictureHashes(pictures: IAudioMetadata["common"]["picture"]) {
-    return (pictures ?? []).map((picture) => createHash("sha256").update(picture.data).digest("hex")).sort();
+    return hashPictures(pictures).sorted;
 }

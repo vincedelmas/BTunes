@@ -8,6 +8,7 @@ import {parseFile} from "music-metadata";
 import {execFile} from "node:child_process";
 import {TagService} from "../src/main/services/tags.ts";
 import {tagPatchSchema} from "../src/shared/schemas/tags.ts";
+import {LibraryService} from "../src/main/services/library.ts";
 import {normalizeArtwork} from "../src/main/services/artwork.ts";
 import {LibraryRepository} from "../src/main/repositories/library.ts";
 import {appendFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile} from "node:fs/promises";
@@ -585,5 +586,37 @@ void test("unrecognized corrupt embedded artwork leaves the original file untouc
     }
     finally {
         await f.close();
+    }
+});
+
+void test("batch tag saves reuse parsed metadata for one LibraryService upsert without re-reading files", async () => {
+    const f = await fixture();
+    let libraryReads = 0;
+    const library = new LibraryService(f.repo, join(f.root, "covers"), async (path, options) => {
+        libraryReads++;
+        return parseFile(path, options);
+    });
+    const service = new TagService(library, join(f.root, "batch-backups"));
+
+    try {
+        const tracks = await Promise.all([f.create("mp3"), f.create("flac"), f.create("m4a")]);
+        libraryReads = 0;
+        const revisionBefore = f.repo.revision;
+
+        const preview = await service.preview(tracks.map((track) => track.id), { artist: "Batch artist" });
+        const result = await service.save(preview.token);
+        assert.equal(result.updated, 3);
+        assert.equal(libraryReads, 0, "TagService should pass already-parsed metadata to indexParsed without re-parsing");
+        assert.equal(f.repo.revision, revisionBefore + 1, "Batch tag save should bump library revision once");
+
+        for (const track of tracks) {
+            const saved = f.repo.get(track.id);
+            assert.equal(saved?.artist, "Batch artist");
+            assert.ok(saved?.cover, "Embedded artwork hash should be stored in the cover cache");
+        }
+    }
+    finally {
+        await library.close();
+        await rm(f.root, { recursive: true, force: true });
     }
 });

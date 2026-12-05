@@ -7,18 +7,20 @@ import {execFile} from "node:child_process";
 import type {LibraryService} from "./library";
 import {tagFields} from "../../shared/tags.ts";
 import {tagArguments} from "./tag-arguments.ts";
+import {runWithConcurrency} from "./concurrency.ts";
 import type {EmbeddedArtwork} from "../types/artwork.ts";
 import type {PlannedFile, SavePlan} from "../types/tags";
 import {basename, dirname, extname, join} from "node:path";
 import type {IAudioMetadata, IPicture} from "music-metadata";
 import {genreChoices, resolveGenre} from "../../shared/genres.ts";
 import {tagPatchFieldsSchema} from "../../shared/schemas/tags.ts";
-import {parseAudioFile, pictureHashes, readTags} from "./metadata.ts";
+import {hashPictures, parseAudioFile, pictureHashes, readTags} from "./metadata.ts";
 import type {TagPatch, TagPreview, TagSaveResult} from "../../shared/types/tags.ts";
 import {chmod, copyFile, lstat, mkdir, readdir, rename, rm, writeFile} from "node:fs/promises";
 
 
 const run = promisify(execFile);
+const tagWorkers = 4;
 const previewLifetime = 10 * 60 * 1000;
 const completedBackup = "complete";
 
@@ -40,8 +42,24 @@ const pictureTypeAliases: Record<string, string> = {
 };
 
 
+type TagLibrary = Pick<LibraryService, "repo" | "index"> & Partial<Pick<LibraryService, "indexParsed">>;
+
+interface PreparedTagFile {
+    backup: string;
+    temporary: string;
+    file: PlannedFile;
+    coverHash: string | null;
+    metadata: IAudioMetadata;
+}
+
+
 function isKilledProcessError(error: unknown) {
     return typeof error === "object" && error !== null && "killed" in error && error.killed === true;
+}
+
+
+function sameHashes(first: readonly string[], second: readonly string[]) {
+    return first.length === second.length && first.every((value, index) => value === second[index]);
 }
 
 
@@ -102,15 +120,28 @@ function sameSource(first: BigIntStats, second: BigIntStats) {
 
 export class TagService {
     private saving = false;
-    private readonly ffmpeg: () => string;
     private readonly backupRoot: string;
+    private readonly ffmpeg: () => string;
+    private readonly library: TagLibrary;
     private plans = new Map<string, SavePlan>();
-    private readonly library: Pick<LibraryService, "repo" | "index">;
+    private verifiedFfmpeg = new Set<string>();
 
-    constructor(library: Pick<LibraryService, "repo" | "index">, backupRoot: string, ffmpeg: () => string = () => "ffmpeg") {
+    constructor(library: TagLibrary, backupRoot: string, ffmpeg: () => string = () => "ffmpeg") {
         this.ffmpeg = ffmpeg;
         this.library = library;
         this.backupRoot = backupRoot;
+    }
+
+    private async ensureFfmpeg(binary: string) {
+        if (this.verifiedFfmpeg.has(binary)) return;
+
+        try {
+            await run(binary, ["-version"], { timeout: 10000 });
+            this.verifiedFfmpeg.add(binary);
+        }
+        catch {
+            throw new Error("FFmpeg is required to save tags. Install FFmpeg for your Linux distribution or set up managed download tools in BTunes.");
+        }
     }
 
     async removeCompletedBackups() {
@@ -130,14 +161,11 @@ export class TagService {
     }
 
     async preview(ids: number[], input: TagPatch, artwork?: EmbeddedArtwork): Promise<TagPreview> {
-        const files: PlannedFile[] = [];
         const patch = tagPatchFieldsSchema.parse(input);
         if (patch.genre) {
             const genres = genreChoices(this.library.repo.genres());
             patch.genre = resolveGenre(patch.genre, genres);
         }
-
-        const preview: TagPreview = { token: randomUUID(), files: [] };
 
         if (!Object.keys(patch).length && !artwork) {
             throw new Error("Choose a tag or cover to change.");
@@ -152,7 +180,7 @@ export class TagService {
             this.plans.delete(this.plans.keys().next().value!);
         }
 
-        for (const id of new Set(ids)) {
+        const tracks = [...new Set(ids)].map((id) => {
             const track = this.library.repo.get(id);
             if (!track) throw new Error("Track not found.");
 
@@ -160,8 +188,14 @@ export class TagService {
                 throw new Error("Tag writing currently supports MP3, FLAC, and M4A files.");
             }
 
+            return track;
+        });
+
+        const planned: ({ file: PlannedFile; entry: TagPreview["files"][number] } | undefined)[] = Array.from({ length: tracks.length });
+
+        await runWithConcurrency(tracks, tagWorkers, async (track, index) => {
             const source = await sourceInfo(track.path);
-            const currentValues = readTags(await parseAudioFile(track.path));
+            const currentValues = readTags(await parseAudioFile(track.path, { skipCovers: true }));
 
             const changes = tagFields
                 .filter((field) => patch[field] !== undefined && patch[field] !== currentValues[field])
@@ -177,10 +211,21 @@ export class TagService {
                 throw new Error("A file changed while preparing the preview. Try again.");
             }
 
-            if (!fingerprint) continue;
+            if (!fingerprint) return;
 
-            files.push({ track, source, fingerprint, patch, artwork });
-            preview.files.push({ id, title: track.title, path: track.path, changes });
+            planned[index] = {
+                file: { track, source, fingerprint, patch, artwork },
+                entry: { id: track.id, title: track.title, path: track.path, changes },
+            };
+        });
+
+        const files: PlannedFile[] = [];
+        const preview: TagPreview = { token: randomUUID(), files: [] };
+
+        for (const item of planned) {
+            if (!item) continue;
+            files.push(item.file);
+            preview.files.push(item.entry);
         }
 
         this.plans.set(preview.token, { files, expiresAt: Date.now() + previewLifetime });
@@ -205,17 +250,14 @@ export class TagService {
         let backupCreated = false;
         let needsRecovery = false;
 
-        const replaced: (typeof prepared)[number][] = [];
+        const temporaries: string[] = [];
+        const replaced: PreparedTagFile[] = [];
         const backupDirectory = join(this.backupRoot, token);
-        const prepared: { file: PlannedFile; temporary: string; backup: string }[] = [];
+        const prepared: PreparedTagFile[] = Array.from({ length: plan.files.length });
 
         try {
-            try {
-                await run(this.ffmpeg(), ["-version"], { timeout: 10000 });
-            }
-            catch {
-                throw new Error("FFmpeg is required to save tags. Install FFmpeg for your Linux distribution or set up managed download tools in BTunes.");
-            }
+            const ffmpegBinary = this.ffmpeg();
+            await this.ensureFfmpeg(ffmpegBinary);
 
             await mkdir(backupDirectory, { recursive: true });
             backupCreated = true;
@@ -232,8 +274,8 @@ export class TagService {
                 await writeFile(imagePath, artwork.data);
             }
 
-            // Prepare and verify output before replacing any source file
-            for (const file of plan.files) {
+            // Prepare and verify output before replacing any source file.
+            await runWithConcurrency(plan.files, tagWorkers, async (file, index) => {
                 const { track, patch } = file;
                 if (!sameSource(await sourceInfo(track.path), file.source)) {
                     throw new Error("A file changed since the preview. Preview your changes again.");
@@ -241,30 +283,29 @@ export class TagService {
 
                 const temporary = join(dirname(track.path), "." + basename(track.path) + "." + token + ".tmp");
                 const backup = join(backupDirectory, track.id + extname(track.path));
-
-                const item = { file, temporary, backup };
-                prepared.push(item);
+                temporaries.push(temporary);
 
                 await copyFile(track.path, backup);
                 if (await fileHash(backup) !== file.fingerprint) {
                     throw new Error("A file changed since the preview. Preview your changes again.");
                 }
 
-                const original = await parseAudioFile(backup);
+                const original = file.artwork ? undefined : await parseAudioFile(backup);
                 const format = formats[extname(track.path).toLowerCase()];
-                const expectedPictures = file.artwork ? [file.artwork.hash] : pictureHashes(original.common.picture);
+                const expectedPictures = file.artwork ? [file.artwork.hash] : pictureHashes(original!.common.picture);
                 const written = await this.writeTaggedFile({
                     backup,
                     format,
                     original,
                     temporary,
+                    ffmpegBinary,
                     backupDirectory,
                     expectedPictures,
                     trackId: track.id,
                     metadataArguments: tagArguments(patch),
                     replacementArtworkPath: file.artwork ? imagePath : undefined,
                 });
-                const writtenValues = readTags(written);
+                const writtenValues = readTags(written.metadata);
 
                 for (const field of tagFields) {
                     if (patch[field] !== undefined && writtenValues[field] !== patch[field]) {
@@ -272,12 +313,19 @@ export class TagService {
                     }
                 }
 
-                if (JSON.stringify(expectedPictures) !== JSON.stringify(pictureHashes(written.common.picture))) {
+                if (!sameHashes(expectedPictures, written.pictures)) {
                     throw new Error("Artwork verification failed. Original file not replaced.");
                 }
 
                 await chmod(temporary, Number(file.source.mode));
-            }
+                prepared[index] = {
+                    file,
+                    backup,
+                    temporary,
+                    metadata: written.metadata,
+                    coverHash: file.artwork ? file.artwork.hash : written.coverHash,
+                };
+            });
 
             for (const item of prepared) {
                 if (!sameSource(await sourceInfo(item.file.track.path), item.file.source)) {
@@ -288,8 +336,17 @@ export class TagService {
                 replaced.push(item);
             }
 
-            for (const { file } of prepared) {
-                await this.library.index(file.track.path, { force: true });
+            if (this.library.indexParsed) {
+                await this.library.indexParsed(prepared.map((item) => ({
+                    path: item.file.track.path,
+                    metadata: item.metadata,
+                    coverHash: item.coverHash,
+                })));
+            }
+            else {
+                for (const { file } of prepared) {
+                    await this.library.index(file.track.path, { force: true });
+                }
             }
 
             return { updated: prepared.length };
@@ -317,7 +374,7 @@ export class TagService {
             throw error;
         }
         finally {
-            await Promise.allSettled(prepared.map(({ temporary }) => rm(temporary, { force: true })));
+            await Promise.allSettled(temporaries.map((temporary) => rm(temporary, { force: true })));
             if (backupCreated && !needsRecovery) {
                 // Leave a cleanup marker if deleting the backup needs to be retried at startup.
                 await writeFile(join(backupDirectory, completedBackup), "", { flag: "wx" }).catch(() => undefined);
@@ -332,14 +389,15 @@ export class TagService {
         format: string;
         trackId: number;
         temporary: string;
+        ffmpegBinary: string;
         backupDirectory: string;
-        original: IAudioMetadata;
+        original?: IAudioMetadata;
         expectedPictures: string[];
         metadataArguments: string[];
         replacementArtworkPath?: string;
     }) {
         const remux = async (imageArguments: string[], streamMetadata: string[] = []) => {
-            await run(this.ffmpeg(), [
+            await run(options.ffmpegBinary, [
                 "-nostdin", "-v", "error", "-n", "-i", options.backup, ...imageArguments,
                 "-map_metadata", "0", "-c", "copy", ...streamMetadata, ...options.metadataArguments,
                 "-f", options.format, options.temporary,
@@ -362,39 +420,53 @@ export class TagService {
             firstError = error;
         }
 
-        const pictures = options.original.common.picture;
-        const expectedJson = JSON.stringify(options.expectedPictures);
-        const droppedPicture = written !== undefined
-            && expectedJson !== JSON.stringify(pictureHashes(written.common.picture));
+        const hashed = written ? hashPictures(written.common.picture) : undefined;
+        const pictures = options.original?.common.picture;
+        const droppedPicture = hashed !== undefined && !sameHashes(options.expectedPictures, hashed.sorted);
 
         const shouldRetry = (firstError !== undefined || droppedPicture)
             && !options.replacementArtworkPath
-            && !options.original.format.hasVideo
+            && !options.original?.format.hasVideo
             && Boolean(pictures?.length)
             && !isKilledProcessError(firstError);
 
         if (!shouldRetry) {
-            if (firstError !== undefined || !written) {
+            if (firstError !== undefined || !written || !hashed) {
                 throw firstError;
             }
 
-            return written;
+            return {
+                metadata: written,
+                pictures: hashed.sorted,
+                coverHash: hashed.primary,
+            };
         }
 
         // Re-attach existing artwork with its detected format when mislabeled or unmapped MIME types break stream copy.
         const extracted = await extractPictures(pictures!, options.format, options.backupDirectory, options.trackId);
 
         if (!extracted) {
-            if (firstError !== undefined || !written) {
+            if (firstError !== undefined || !written || !hashed) {
                 throw firstError;
             }
 
-            return written;
+            return {
+                metadata: written,
+                pictures: hashed.sorted,
+                coverHash: hashed.primary,
+            };
         }
 
         try {
             await rm(options.temporary, { force: true });
-            return await remux(extracted.imageArguments, extracted.streamMetadata);
+            const retried = await remux(extracted.imageArguments, extracted.streamMetadata);
+            const retriedHashed = hashPictures(retried.common.picture);
+
+            return {
+                metadata: retried,
+                pictures: retriedHashed.sorted,
+                coverHash: retriedHashed.primary,
+            };
         }
         finally {
             await Promise.allSettled(extracted.files.map((path) => rm(path, { force: true })));
