@@ -4,9 +4,14 @@ import {usePreference} from "@/hooks/use-preference";
 import {getErrorMessage} from "../../../shared/errors";
 import type {Track} from "../../../shared/types/library";
 import {useEffect, useEffectEvent, useRef, useState} from "react";
+import {readPreference, writePreference} from "@/lib/preferences";
 import type {PlaybackQueue} from "../../../shared/types/playback-queue";
 import {repeatSchema, volumeSchema, shuffleSchema} from "../../../shared/schemas/preferences";
 import {clearUpcoming, removeQueuedTrack, reorderUpcoming, restoreUpcoming, shuffleUpcoming} from "../../../shared/playback-queue";
+
+
+const volumeKey = "btunes.volume.v1";
+const volumeSaveDelayMs = 150;
 
 
 export function usePlayer(onError: (message: string) => void, onSkip: (track: Track) => void) {
@@ -18,7 +23,9 @@ export function usePlayer(onError: (message: string) => void, onSkip: (track: Tr
     const unshuffledOrder = useRef<number[]>([]);
     const counted = useRef(false);
     const [currentTrack, setCurrentTrack] = useState<Track>();
-    const [volume, setVolume] = usePreference("btunes.volume.v1", volumeSchema, 0.7);
+    const [volume, setVolume] = useState(() => readPreference(volumeKey, volumeSchema, 0.7));
+    const latestVolume = useRef(volume);
+    const persistedVolume = useRef(volume);
     const [repeat, setRepeat] = usePreference<RepeatMode>("btunes.repeat.v1", repeatSchema, "off");
     const [nativeVolume, setNativeVolume] = useState(false);
     const [playing, setPlaying] = useState(false);
@@ -109,6 +116,33 @@ export function usePlayer(onError: (message: string) => void, onSkip: (track: Tr
     useEffect(() => {
         if (audio.current) audio.current.volume = nativeVolume ? 1 : volume;
     }, [volume, nativeVolume]);
+
+    useEffect(() => {
+        latestVolume.current = volume;
+        if (persistedVolume.current === volume) return;
+
+        // Coalesce localStorage writes while scrubbing the volume slider.
+        const timer = setTimeout(() => {
+            persistedVolume.current = volume;
+            writePreference(volumeKey, volume);
+        }, volumeSaveDelayMs);
+
+        return () => clearTimeout(timer);
+    }, [volume]);
+
+    useEffect(() => {
+        const flush = () => {
+            if (persistedVolume.current === latestVolume.current) return;
+            persistedVolume.current = latestVolume.current;
+            writePreference(volumeKey, latestVolume.current);
+        };
+
+        window.addEventListener("pagehide", flush);
+        return () => {
+            window.removeEventListener("pagehide", flush);
+            flush();
+        };
+    }, []);
 
     function stop() {
         audio.current?.pause();

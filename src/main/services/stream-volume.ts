@@ -4,6 +4,7 @@ import {createInterface} from "node:readline";
 import {execFile, spawn} from "node:child_process";
 
 
+const selfEchoWindowMs = 250;
 const execute = promisify(execFile);
 const runPactl = async (args: string[]) => {
     const result = await execute("pactl", args, { timeout: 3000, maxBuffer: 1024 * 1024 });
@@ -14,9 +15,12 @@ const runPactl = async (args: string[]) => {
 interface AudioStream {
     mute: boolean;
     index: number;
-    volume: Record<string, { value: number }>;
     properties: Record<string, string>;
+    volume: Record<string, { value: number }>;
 }
+
+
+type PendingSync = "none" | "write" | "discover";
 
 
 async function ownsProcess(pid: number) {
@@ -38,19 +42,22 @@ async function ownsProcess(pid: number) {
 
 export class StreamVolumeService {
     private busy = false;
+    private dirty = false;
     private closed = false;
     private playing = false;
-    private refreshAgain = false;
+    private revision = 0;
+    private volume: number | undefined;
+    private streams = new Set<number>();
+    private mutedStreams = new Set<number>();
+    private pendingSync: PendingSync = "none";
+    private ignoreEchoUntil = new Map<number, number>();
     private subscription?: ReturnType<typeof spawn>;
     private retry?: ReturnType<typeof setTimeout>;
     private eventTimer?: ReturnType<typeof setTimeout>;
     private fallback?: ReturnType<typeof setInterval>;
-    private dirty = false;
-    private revision = 0;
-    private volume: number | undefined;
-    private streams = new Set<number>();
     private reported: { volume: number; native: boolean } | undefined;
 
+    private readonly now: () => number;
     private readonly run: typeof runPactl;
     private readonly owns: typeof ownsProcess;
     private readonly notify: (volume: number, native: boolean) => void;
@@ -59,7 +66,9 @@ export class StreamVolumeService {
         notify: (volume: number, native: boolean) => void,
         run = runPactl,
         owns = ownsProcess,
+        now = Date.now,
     ) {
+        this.now = now;
         this.run = run;
         this.owns = owns;
         this.notify = notify;
@@ -77,15 +86,7 @@ export class StreamVolumeService {
         lines.on("line", (line) => {
             clearInterval(this.fallback);
             this.fallback = undefined;
-            const change = /^Event '(new|change|remove)' on sink-input #(\d+)$/.exec(line);
-            if (!change || this.eventTimer || this.closed) return;
-            if (change[1] !== "new" && !this.streams.has(Number(change[2]))) return;
-
-            this.eventTimer = setTimeout(() => {
-                this.eventTimer = undefined;
-                void this.refresh();
-            }, 50);
-            this.eventTimer.unref();
+            this.handleSubscriptionLine(line);
         });
         subscription.on("spawn", () => {
             void this.refresh();
@@ -97,7 +98,7 @@ export class StreamVolumeService {
             this.subscription = undefined;
             if (this.closed) return;
 
-            this.streams.clear();
+            this.clearCachedStreams();
             void this.refresh();
 
             if (!this.fallback) {
@@ -113,6 +114,42 @@ export class StreamVolumeService {
             }, 30000);
             this.retry.unref();
         });
+    }
+
+    private handleSubscriptionLine(line: string) {
+        const change = /^Event '(new|change|remove)' on sink-input #(\d+)$/.exec(line);
+        if (!change || this.eventTimer || this.closed) return;
+
+        const streamId = Number(change[2]);
+        if (change[1] !== "new" && !this.streams.has(streamId)) return;
+        if (change[1] === "change" && (this.ignoreEchoUntil.get(streamId) ?? 0) > this.now()) return;
+
+        this.eventTimer = setTimeout(() => {
+            this.eventTimer = undefined;
+            void this.refresh();
+        }, 50);
+        this.eventTimer.unref();
+    }
+
+    private clearCachedStreams() {
+        this.streams.clear();
+        this.mutedStreams.clear();
+        this.ignoreEchoUntil.clear();
+    }
+
+    private markSelfEcho(streamId: number) {
+        this.ignoreEchoUntil.set(streamId, this.now() + selfEchoWindowMs);
+    }
+
+    private async applyVolume(streamId: number, streamVolume: number, volume: number, muted: boolean) {
+        this.markSelfEcho(streamId);
+        await this.run(["set-sink-input-volume", String(streamId), String(streamVolume)]);
+        if (muted && volume > 0) {
+            this.markSelfEcho(streamId);
+            await this.run(["set-sink-input-mute", String(streamId), "0"]);
+            this.mutedStreams.delete(streamId);
+        }
+        this.markSelfEcho(streamId);
     }
 
     close() {
@@ -138,7 +175,7 @@ export class StreamVolumeService {
         this.volume = volume;
         this.dirty = true;
         this.revision++;
-        await this.refresh();
+        await this.sync(false);
     }
 
     private report(native: boolean) {
@@ -149,10 +186,16 @@ export class StreamVolumeService {
         this.notify(this.volume, native);
     }
 
-    async refresh() {
+    refresh() {
+        return this.sync(true);
+    }
+
+    private async sync(forceDiscover: boolean) {
         if (this.closed || this.volume === undefined) return;
         if (this.busy) {
-            this.refreshAgain = true;
+            if (forceDiscover || this.pendingSync === "none") {
+                this.pendingSync = forceDiscover ? "discover" : "write";
+            }
             return;
         }
 
@@ -160,6 +203,28 @@ export class StreamVolumeService {
         const revision = this.revision;
 
         try {
+            if (!forceDiscover && this.dirty && this.streams.size > 0) {
+                const volume = this.volume;
+                // PulseAudio volume is cubic; the player preference is linear signal gain.
+                const streamVolume = Math.round(Math.cbrt(volume) * 65536);
+
+                try {
+                    for (const streamId of this.streams) {
+                        await this.applyVolume(streamId, streamVolume, volume, this.mutedStreams.has(streamId));
+                        if (this.closed || revision !== this.revision || !this.streams.size) return;
+                    }
+
+                    this.dirty = false;
+                    this.report(true);
+                    return;
+                }
+                catch {
+                    // Cached stream indices can disappear before pactl subscribe reports removal.
+                    this.clearCachedStreams();
+                    if (this.closed || revision !== this.revision) return;
+                }
+            }
+
             const inputs: AudioStream[] = JSON.parse(await this.run(["-f", "json", "list", "sink-inputs"]));
             const streams: AudioStream[] = [];
 
@@ -172,21 +237,19 @@ export class StreamVolumeService {
             if (this.closed || revision !== this.revision) return;
 
             if (!streams.length) {
-                this.streams.clear();
+                this.clearCachedStreams();
                 this.report(false);
                 return;
             }
 
+            this.mutedStreams = new Set(streams.filter((stream) => stream.mute).map((stream) => stream.index));
             const added = streams.some((stream) => !this.streams.has(stream.index));
             if (this.dirty || added) {
                 const volume = this.volume;
                 // PulseAudio volume is cubic; the player preference is linear signal gain.
                 const streamVolume = Math.round(Math.cbrt(volume) * 65536);
                 for (const stream of streams) {
-                    await this.run(["set-sink-input-volume", String(stream.index), String(streamVolume)]);
-                    if (stream.mute && volume > 0) {
-                        await this.run(["set-sink-input-mute", String(stream.index), "0"]);
-                    }
+                    await this.applyVolume(stream.index, streamVolume, volume, stream.mute);
                 }
                 if (this.closed || revision !== this.revision) return;
 
@@ -203,18 +266,22 @@ export class StreamVolumeService {
             }
 
             this.streams = new Set(streams.map((stream) => stream.index));
+            for (const streamId of this.ignoreEchoUntil.keys()) {
+                if (!this.streams.has(streamId)) this.ignoreEchoUntil.delete(streamId);
+            }
             this.report(true);
         }
         catch {
             // Keep HTML audio volume working when pactl or an audio server is unavailable.
-            this.streams.clear();
+            this.clearCachedStreams();
             this.report(false);
         }
         finally {
             this.busy = false;
-            if (this.refreshAgain) {
-                this.refreshAgain = false;
-                await this.refresh();
+            const next = this.pendingSync;
+            this.pendingSync = "none";
+            if (next !== "none") {
+                await this.sync(next === "discover");
             }
         }
     }

@@ -1,8 +1,11 @@
 import {rpc} from "@/lib/rpc";
-import {useEffect, useEffectEvent} from "react";
 import type {PlayerState} from "@/types/player";
+import {useEffect, useEffectEvent, useRef} from "react";
 import type {Track} from "../../../shared/types/library";
-import type {MediaCommand} from "../../../shared/types/media";
+import type {MediaCommand, MediaState} from "../../../shared/types/media";
+
+
+const volumeUpdateIntervalMs = 50;
 
 
 export function useMediaSession(player: PlayerState, track?: Track) {
@@ -11,6 +14,10 @@ export function useMediaSession(player: PlayerState, track?: Track) {
     const canWrap = player.repeat !== "off" && player.queue.length > 0;
     const canGoNext = active && (player.queueIndex < player.queue.length - 1 || canWrap);
     const canGoPrevious = active && (player.queueIndex > 0 || canWrap);
+    const lastStateKey = useRef<string | undefined>(undefined);
+    const lastSentAt = useRef(-Infinity);
+    const pendingState = useRef<MediaState | undefined>(undefined);
+    const volumeTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
     const handleNativeCommand = useEffectEvent((command: MediaCommand) => {
         switch (command.action) {
@@ -51,15 +58,44 @@ export function useMediaSession(player: PlayerState, track?: Track) {
     useEffect(() => {
         if (!window.btunes.nativeMedia) return;
 
-        void rpc("media.update", {
+        const payload: MediaState = {
             active,
             canGoNext,
             canGoPrevious,
             volume: player.volume,
             playing: player.playing,
             track: id !== undefined ? { id, title, album, artist } : undefined,
-        }).catch(console.error);
+        };
+        const stateKey = JSON.stringify([active, canGoNext, canGoPrevious, player.playing, id, title, album, artist]);
+        const send = (next: MediaState) => {
+            lastSentAt.current = performance.now();
+            pendingState.current = undefined;
+            void rpc("media.update", next).catch(console.error);
+        };
+
+        const elapsed = performance.now() - lastSentAt.current;
+        if (lastStateKey.current !== stateKey || elapsed >= volumeUpdateIntervalMs) {
+            lastStateKey.current = stateKey;
+            clearTimeout(volumeTimer.current);
+            volumeTimer.current = undefined;
+            send(payload);
+            return;
+        }
+
+        // Coalesce rapid volume-only slider ticks into a single trailing IPC update.
+        pendingState.current = payload;
+        if (volumeTimer.current !== undefined) return;
+
+        volumeTimer.current = setTimeout(() => {
+            volumeTimer.current = undefined;
+            if (pendingState.current) send(pendingState.current);
+        }, volumeUpdateIntervalMs - elapsed);
     }, [active, canGoNext, canGoPrevious, player.volume, player.playing, id, title, album, artist]);
+
+    useEffect(() => () => {
+        clearTimeout(volumeTimer.current);
+        volumeTimer.current = undefined;
+    }, []);
 
     const handleAction = useEffectEvent((action: MediaSessionAction) => {
         switch (action) {

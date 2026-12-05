@@ -120,3 +120,55 @@ void test("low app volume preserves linear gain and mute and full volume remain 
     }
     state.service.close();
 });
+
+
+void test("cached stream writes skip sink-input discovery, recover when a stream disappears, and suppress self-echoes", async () => {
+    const writes: string[][] = [];
+    let reads = 0;
+    let clock = 1000;
+    let inputs = [stream(1, 10)];
+    const service = new StreamVolumeService(
+        () => undefined,
+        async (args) => {
+            if (args[0] === "-f") {
+                reads++;
+                return JSON.stringify(inputs);
+            }
+
+            const target = Number(args[1]);
+            const input = inputs.find((item) => item.index === target);
+            if (!input) throw new Error("No such entity");
+            writes.push(args);
+            if (args[0] === "set-sink-input-volume") {
+                input.volume.mono.value = Number(args[2]);
+            }
+            return "";
+        },
+        async (pid) => pid === 10,
+        () => clock,
+    );
+
+    await service.setVolume(0.4);
+    assert.equal(reads, 1);
+
+    await service.setVolume(0.5);
+    await service.setVolume(0.6);
+    assert.equal(reads, 1, "Direct writes should reuse cached stream IDs without re-listing sink-inputs");
+    assert.equal(writes.length, 3);
+
+    const handleLine = (service as unknown as { handleSubscriptionLine: (line: string) => void }).handleSubscriptionLine.bind(service);
+    handleLine("Event 'change' on sink-input #1");
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    assert.equal(reads, 1, "Self-echoed change events within the cooldown window should be ignored");
+
+    clock += 300;
+    handleLine("Event 'change' on sink-input #1");
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    assert.equal(reads, 2, "Change events after the cooldown window should trigger discovery");
+
+    inputs = [stream(7, 10)];
+    await service.setVolume(0.8);
+    assert.equal(reads, 3, "A failed direct write should fall back to sink-input discovery");
+    assert.deepEqual(writes.at(-1), ["set-sink-input-volume", "7", "60838"]);
+    service.close();
+});
