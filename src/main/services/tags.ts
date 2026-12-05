@@ -289,7 +289,7 @@ export class TagService {
             }
 
             for (const { file } of prepared) {
-                await this.library.index(file.track.path);
+                await this.library.index(file.track.path, { force: true });
             }
 
             return { updated: prepared.length };
@@ -302,7 +302,7 @@ export class TagService {
                 try {
                     await copyFile(item.backup, item.temporary);
                     await rename(item.temporary, item.file.track.path);
-                    await this.library.index(item.file.track.path);
+                    await this.library.index(item.file.track.path, { force: true });
                 }
                 catch {
                     failures.push(item.file.track.path);

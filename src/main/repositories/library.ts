@@ -10,6 +10,13 @@ import type {IndexedFile, IndexedTrack, Snapshot, TrackActivity, TrackActivityUp
 
 const activityHistoryLimit = 256;
 const trackActivityColumns = { id: tracks.id, plays: tracks.plays, favorite: tracks.favorite, lastPlayed: tracks.lastPlayed };
+const indexedFileColumns = {
+    path: tracks.path,
+    size: tracks.size,
+    duration: tracks.duration,
+    modifiedAt: tracks.modifiedAt,
+    albumArtist: tracks.albumArtist,
+};
 
 
 export class LibraryRepository {
@@ -205,25 +212,28 @@ export class LibraryRepository {
             .all();
     }
 
+    indexedFile(path: string): IndexedFile | undefined {
+        return this.queries
+            .select(indexedFileColumns)
+            .from(tracks)
+            .where(eq(tracks.path, path))
+            .get();
+    }
+
     indexedFiles(): IndexedFile[] {
         return this.queries
-            .select({
-                path: tracks.path,
-                size: tracks.size,
-                modifiedAt: tracks.modifiedAt,
-                duration: tracks.duration,
-                albumArtist: tracks.albumArtist,
-            }).from(tracks)
+            .select(indexedFileColumns)
+            .from(tracks)
             .all();
     }
 
     remove(path: string) {
-        this.queries
+        const result = this.queries
             .delete(tracks)
             .where(eq(tracks.path, path))
             .run();
 
-        this.bumpRevision();
+        if (result.changes > 0) this.bumpRevision();
     }
 
     create(name: string, rule?: string) {

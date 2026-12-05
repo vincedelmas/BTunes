@@ -21,6 +21,7 @@ export class LibraryService {
     private reconciliation?: Promise<{ errors: string[] }>;
     readonly covers: string;
     private watcher?: FSWatcher;
+    private watched = new Set<string>();
     private watching = Promise.resolve();
     private coverSweep = Promise.resolve();
     private coverWrites = new Map<string, Promise<void>>();
@@ -63,11 +64,12 @@ export class LibraryService {
         }
     }
 
-    async index(path: string) {
+    async index(path: string, options?: { force?: boolean }) {
         if (!isAudioFile(path)) return;
 
         await this.enqueue([path], async () => {
-            const indexed = await this.readTrack(path);
+            const previous = options?.force ? undefined : this.repo.indexedFile(path);
+            const indexed = await this.readTrack(path, previous);
             if (!indexed) return;
 
             await this.verifyTrack(path, indexed.file);
@@ -352,21 +354,34 @@ export class LibraryService {
         return this.watching;
     }
 
-    private async watchFolders() {
-        if (this.closing) return;
-        await this.watcher?.close();
+    private watchFolders() {
         if (this.closing) return;
 
-        this.watcher = watch(this.repo.watchedFolders().map((folder) => folder.path), {
+        const folders = this.repo.watchedFolders().map((folder) => folder.path);
+        if (this.watcher) {
+            const next = new Set(folders);
+            const removed = [...this.watched].filter((folder) => !next.has(folder));
+            const added = folders.filter((folder) => !this.watched.has(folder));
+
+            if (removed.length) this.watcher.unwatch(removed);
+            if (added.length) this.watcher.add(added);
+            this.watched = next;
+            return;
+        }
+
+        this.watched = new Set(folders);
+        this.watcher = watch(folders, {
             ignoreInitial: true,
             awaitWriteFinish: { stabilityThreshold: 1500, pollInterval: 200 },
+            ignored: (path, stats) => /^\..+\.[a-f0-9-]{36}\.tmp$/.test(basename(path))
+                || Boolean(stats?.isFile() && !isAudioFile(path)),
         });
         const indexChangedFile = (path: string) => {
             if (!this.closing) void this.index(path).catch(console.error);
         };
         this.watcher.on("add", indexChangedFile).on("change", indexChangedFile)
             .on("unlink", (path) => {
-                if (!this.closing) void this.remove(path).catch(console.error);
+                if (!this.closing && isAudioFile(path)) void this.remove(path).catch(console.error);
             }).on("error", console.error);
     }
 
@@ -376,6 +391,8 @@ export class LibraryService {
             this.closed = (async () => {
                 await this.watching.catch(() => undefined);
                 await this.watcher?.close().catch(console.error);
+                this.watcher = undefined;
+                this.watched.clear();
                 await Promise.allSettled(this.operations);
                 await Promise.allSettled(this.jobs.values());
                 this.repo.db.close();

@@ -121,6 +121,7 @@ void test("deleting a song during indexing cannot resurrect its database entry",
     try {
         await library.index(path);
         pause = true;
+        audio(path, "Updated");
         const indexing = library.index(path);
         const failedIndex = assert.rejects(indexing, /ENOENT/);
         await entered.promise;
@@ -160,7 +161,7 @@ void test("shared artwork is written once and reconciliation prunes only unrefer
         assert.match(hash, /^[a-f0-9]{64}$/);
         const cover = join(covers, hash);
         await utimes(cover, 1000, 1000);
-        await library.index(first);
+        await library.index(first, { force: true });
         assert.equal((await stat(cover)).mtimeMs, 1000000, "Reindexing a shared cover should reuse the cached file");
 
         const orphan = "f".repeat(64);
@@ -178,6 +179,60 @@ void test("shared artwork is written once and reconciliation prunes only unrefer
         await rm(second);
         await library.reconcile();
         assert.deepEqual(await readdir(covers), ["other.txt"]);
+    }
+    finally {
+        await library.close();
+        await rm(root, { recursive: true, force: true });
+    }
+});
+
+void test("index skips unchanged files and remove does not bump revision when absent", async () => {
+    const root = await mkdtemp(join(tmpdir(), "btunes-dedupe-"));
+    const firstFolder = join(root, "first");
+    const secondFolder = join(root, "second");
+    await mkdir(firstFolder);
+    await mkdir(secondFolder);
+    const trackPath = join(firstFolder, "song.flac");
+    audio(trackPath, "Initial");
+
+    let changes = 0;
+    let reads = 0;
+    const repo = new LibraryRepository(":memory:", undefined, () => {
+        changes++;
+    });
+    const library = new LibraryService(repo, join(root, "covers"), async (path) => {
+        reads++;
+        return parseFile(path);
+    });
+
+    try {
+        await library.index(trackPath);
+        assert.equal(reads, 1);
+        const revisionAfterIndex = repo.revision;
+        const changesAfterIndex = changes;
+
+        await library.index(trackPath);
+        assert.equal(reads, 1, "Unchanged files should skip metadata parsing on index");
+        assert.equal(repo.revision, revisionAfterIndex);
+        assert.equal(changes, changesAfterIndex);
+
+        await library.index(trackPath, { force: true });
+        assert.equal(reads, 2, "Forced index should re-read unchanged files");
+        assert.equal(repo.revision, revisionAfterIndex + 1);
+
+        const revisionBeforeNoopRemove = repo.revision;
+        const changesBeforeNoopRemove = changes;
+        repo.remove(join(firstFolder, "missing.txt"));
+        await library.remove(join(firstFolder, "missing.txt"));
+        assert.equal(repo.revision, revisionBeforeNoopRemove);
+        assert.equal(changes, changesBeforeNoopRemove);
+
+        await library.scan(firstFolder);
+        const watcherBefore = (library as unknown as { watcher?: unknown }).watcher;
+        assert.ok(watcherBefore);
+        await library.scan(secondFolder);
+        const watcherAfter = (library as unknown as { watcher?: unknown }).watcher;
+        assert.equal(watcherAfter, watcherBefore, "Adding a folder should reuse the existing watcher");
     }
     finally {
         await library.close();
